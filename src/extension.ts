@@ -1,7 +1,8 @@
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { cfg, debugDir, followCursorMode, isTexDocument, platformSupported, processEnv, resolveServer } from './config';
+import { discoverBuildCacheRoots, preserveCustomBuildCaches, pruneBuildCaches } from './buildCache';
+import { cfg, customBuildDirs, debugDir, followCursorMode, isTexDocument, platformSupported, processEnv, resolveServer } from './config';
 import { cursorGesturePosition } from './cursorGesture';
 import { PreviewPanel, VIEW_TYPE } from './preview/panel';
 import { ResourceLoader } from './resources';
@@ -43,6 +44,19 @@ export function activate(context: vscode.ExtensionContext): Api {
   diagnostics = vscode.languages.createDiagnosticCollection('realtime-tex');
   statusBar = new StatusBar();
   context.subscriptions.push(log, diagnostics, statusBar, { dispose: () => session?.dispose() });
+
+  const cleanup = async () => {
+    try {
+      const roots = await discoverBuildCacheRoots(ctx.storageUri?.fsPath, ctx.globalStorageUri.fsPath);
+      for (const custom of customBuildDirs(ctx)) await preserveCustomBuildCaches(roots, custom);
+      const removed = await pruneBuildCaches(roots);
+      if (removed) log.appendLine(`[cache] Removed ${removed} unused build cache(s) after 30 days.`);
+    } catch (error) { log.appendLine(`[cache] Cleanup skipped: ${error}`); }
+  };
+  void cleanup();
+  const cacheTimer = setInterval(() => void cleanup(), 24 * 60 * 60 * 1000);
+  cacheTimer.unref();
+  context.subscriptions.push({ dispose: () => clearInterval(cacheTimer) });
 
   const reg = (id: string, fn: (...args: any[]) => unknown) => context.subscriptions.push(vscode.commands.registerCommand(id, fn));
   reg('realtimeTex.openPreview', (uri?: vscode.Uri) => openPreview(uri, true));

@@ -75,6 +75,8 @@ On every push to `main` and every pull request, CI verifies the source/runtime p
 
 ## Documents and privacy
 
+Build caches in this extension's default VS Code storage are checked on activation and daily. Only caches unused for 30 days are removed; open sessions (including stopped previews), running engines, and recently changed output keep their caches. Older caches without usage records receive a full 30-day grace period first. Custom `realtimeTex.buildDir` locations are excluded. Reopening an expired cache triggers a fresh compile; source files and exported PDFs outside the cache are unaffected.
+
 Your papers stay on your computer. The repository and VSIX exclude local paper builds, screenshots, previews, debug bundles, personal configuration and temporary files. Debugging is off by default; if enabled, bundles can contain document source and remain in local storage. Do not commit those bundles. Test fixtures in this repository are synthetic or public upstream fixtures.
 
 ## Attribution and license

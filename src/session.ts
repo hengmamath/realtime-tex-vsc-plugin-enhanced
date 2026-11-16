@@ -5,7 +5,8 @@ import { existsSync, readFileSync, promises as fs } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { PreviewModel } from '../webview/model';
-import { buildDirFor, debugDir, engineArgs, exportPathFor, processEnv, resolveServer, ServerLocation } from './config';
+import { buildDirFor, debugDir, engineArgs, exportPathFor, managedBuildRoot, processEnv, resolveServer, ServerLocation } from './config';
+import { discoverBuildCacheRoots, holdBuildCache, preserveCustomBuildCaches, type CacheLease } from './buildCache';
 import { ShadowText } from './edits';
 import { LiveGutter } from './gutter';
 import type { LiveMark } from './liveMarks';
@@ -62,11 +63,16 @@ export class Session implements vscode.Disposable {
   readonly buildDir: string;
   /** Pages, placements and overlays (same rules as the webview; used to replay and to sync). */
   readonly model = new PreviewModel();
+  /** The immutable PDF snapshot belonging to the accepted background layout. */
+  layoutVersion = 0;
+  layoutPdfPath = '';
 
   private proc: RtexProcess | undefined;
   private lifecycle = 0;
   private starting: Promise<void> | undefined;
   private stopping: Promise<void> = Promise.resolve();
+  private readonly cacheRoot: string | undefined;
+  private cacheLease: CacheLease | undefined;
   private server: ServerLocation | undefined;
   private shadows = new Map<string, ShadowText>();
   private readonly sourceLines = new SourceLineJournal();
@@ -121,6 +127,7 @@ export class Session implements vscode.Disposable {
     this.projectRoot = path.dirname(mainFile);
     this.mainRel = path.basename(mainFile);
     this.buildDir = buildDirFor(ctx, mainFile);
+    this.cacheRoot = managedBuildRoot(ctx, mainFile);
     this.statusValue.mainName = this.mainRel;
     this.gutter = new LiveGutter(vscode.Uri.joinPath(ctx.extensionUri, 'media'), {
       relPath: (doc) => this.relPath(doc),
@@ -211,7 +218,16 @@ export class Session implements vscode.Disposable {
       });
       return;
     }
+    if (this.cacheRoot && !this.cacheLease) {
+      const lease = await holdBuildCache(this.cacheRoot, this.buildDir);
+      if (this.disposed || lifecycle !== this.lifecycle) { await lease?.release(); return; }
+      this.cacheLease = lease;
+    }
     await fs.mkdir(this.buildDir, { recursive: true });
+    if (!this.cacheRoot) {
+      const roots = await discoverBuildCacheRoots(this.ctx.storageUri?.fsPath, this.ctx.globalStorageUri.fsPath);
+      await preserveCustomBuildCaches(roots, this.buildDir);
+    }
     if (this.disposed || lifecycle !== this.lifecycle) return;
     const env = processEnv(this.ctx, this.server);
     this.log.appendLine(`[start] bundled enhanced runtime ${this.server.version}: ${env.RTEX_TEXDIR}`);
@@ -238,6 +254,8 @@ export class Session implements vscode.Disposable {
     this.startedAt = Date.now();
     this.generation = -1;
     this.model.clear();
+    this.layoutVersion = 0;
+    this.layoutPdfPath = '';
     this.sourceLines.clear();
     this.gutter.state.clear();
     this.gutter.clear();
@@ -268,6 +286,14 @@ export class Session implements vscode.Disposable {
     const proc = this.proc;
     this.proc = undefined;
     if (proc) this.stopping = proc.stop();
+    // A stopped preview still reads its PDF; release only after disposal and engine exit.
+    if (this.disposed && this.cacheLease) {
+      const lease = this.cacheLease;
+      this.cacheLease = undefined;
+      this.stopping = this.stopping.then(() => lease.release().catch(error => {
+        this.log.appendLine(`[cache] Retaining cache protection after release failed: ${error}`);
+      }));
+    }
     this.disposeWatchers();
     this.gutter.clear();
     clearTimeout(this.pendingTimer);
@@ -694,6 +720,10 @@ export class Session implements vscode.Disposable {
     }
     const keepFromRevision = ev.convergence.state === 'Stale' ? ev.convergence.pending_since : null;
     this.model.applyLayout({ pages: ev.pages_changed, pagesTotal: ev.pages_total, placements: ev.placements, keepFromRevision });
+    this.layoutVersion = ev.versions.layout_version;
+    // The main PDF alias can advance before its LayoutUpdate arrives. Host-detected
+    // glyph fallback needs the same snapshot even when the engine omits pdf_fallback.
+    this.layoutPdfPath = path.join(this.buildDir, 'bg', `layout-${this.layoutVersion}.pdf`);
     advanceBackgroundSourceRevision(this.model, ev.source_revision);
     this.sourceLines.prune(this.model);
     this.statusValue.convergence = ev.convergence;
@@ -712,7 +742,7 @@ export class Session implements vscode.Disposable {
     this.setScreen({ screen: null });
     this.outputEmitter.fire({ kind: 'banner', text: null });
     this.emitStatus();
-    this.outputEmitter.fire({ kind: 'layout', ev, keepFromRevision, pdfPath: ev.pdf_fallback ?? this.pdfPath });
+    this.outputEmitter.fire({ kind: 'layout', ev, keepFromRevision, pdfPath: this.layoutPdfPath });
   }
 
   /**

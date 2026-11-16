@@ -159,7 +159,8 @@ export class PreviewPanel implements vscode.Disposable {
       const pages = [...s.model.pages.values()];
       const overlays = [...s.model.overlays.values()];
       const placements = [...s.model.placements].map(([par_id, fragments]) => ({ par_id, fragments, lines: 0, kind: '' }));
-      this.deliverLayout(s, { pages, pagesTotal: s.model.pagesTotal, placements, keepFromRevision: null, layoutVersion: 0, pdfPath: s.pdfPath });
+      this.deliverLayout(s, { pages, pagesTotal: s.model.pagesTotal, placements, keepFromRevision: null,
+        layoutVersion: s.layoutVersion, pdfPath: s.layoutPdfPath });
       for (const o of overlays) this.delivery.paragraph({ parId: o.parId, dl: o.dl, fragments: o.fragments, revision: o.revision });
     }
   }
@@ -183,6 +184,11 @@ export class PreviewPanel implements vscode.Disposable {
         break;
       }
       case 'dropOverlays':
+        // A fresh process clears the model and may reuse layout-N.pdf names.
+        if (!s.model.hasLayout) {
+          this.delivery.reset();
+          this.cancelOutline();
+        }
         this.delivery.dropOverlays();
         break;
       case 'inputsChanged':

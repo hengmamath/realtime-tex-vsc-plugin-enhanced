@@ -91,6 +91,27 @@ test('live masks are checked against the painted extent of transformed backgroun
   assert.ok(findDestination(m, 'covered'), 'masking ink does not remove destination metadata');
 });
 
+test('PDF page geometry moves background navigation after graphics transforms but leaves live rows native', () => {
+  const m = model(display([
+    row(100, [transform('save'), transform('set', 0, 0, '2 0 0 2'),
+      ...metadata('background', 20, 90), transform('restore')]), row(200, []),
+  ]));
+  m.applyLayout({ pages: [], pagesTotal: 1, keepFromRevision: null, placements: [{ par_id: 5, lines: 1, kind: 'par',
+    fragments: [{ page: 1, first_line: 1, last_line: 1, x: 10 * U, xs: [10 * U], baselines: [200 * U], approximate: false }] }] });
+  m.applyParagraph(5, display([row(7, metadata('live', 20, 0))]), [{ page: 1, first_line: 1, last_line: 1,
+    x: 10 * U, xs: [10 * U], baselines: [200 * U], approximate: false }], 2);
+  const pdf: Mat = [0, 0.5, -0.5, 0, 200 * U, 0];
+  const navigation = pageNavigation(m, 1, pdf);
+  assert.deepEqual(navigation.links[0], { target: 'background', x: 105 * U, y: 20 * U, w: 5 * U, h: 10 * U });
+  assert.deepEqual(navigation.links[1], pageNavigation(m, 1).links[1]);
+  const background = findDestination(m, 'background', () => pdf)!;
+  assert.deepEqual([background.x, background.y], [110 * U, 20 * U]);
+  assert.deepEqual(background.rect, { x: 149 * U, y: 5 * U, w: 4.5 * U, h: 50 * U });
+  assert.deepEqual(findDestination(m, 'live', () => pdf), findDestination(m, 'live'));
+  // Move the background hotspot into the native live row's cleared band.
+  assert.deepEqual(pageNavigation(m, 1, [1, 0, 0, 1, 0, 13 * U]).links.map(l => l.target), ['live']);
+});
+
 test('bundled engine graphicx links and target points follow their actual transformed geometry', {
   skip: realEngineUnavailable, timeout: 120000,
 }, async () => {

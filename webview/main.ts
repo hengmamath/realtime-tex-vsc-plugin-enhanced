@@ -1,13 +1,14 @@
 // The live preview webview: toolbar, guided state screens, lazily rendered pages.
 import type { Action, HostToWebview, PillKind, ScreenKind, WebviewToHost } from '../src/messages';
 import { FollowCursorMode, isFollowCursorMode } from '../src/followCursor';
-import { SP_PER_BP, type DisplayList } from '../src/protocol';
+import { SP_PER_BP, type DisplayList, type PageUpdate } from '../src/protocol';
 import { usedResources } from '../src/resourceUsage';
 import { cachedPictureMoves, PreviewModel, Rect } from './model';
 import { findDestination, pageNavigation, rowBands } from './links';
 import { navigationKey, NavigationDirection, parsePageNumber, ReadingHistory, ReadingPosition } from './navigation';
 import { pageBox, pageGeometryKey } from './pageBox';
-import { initPdfWorker, openPdf, PdfDoc, rasterizePdfImage, renderPdfPage } from './pdf';
+import { initPdfWorker, openPdf, PdfDoc, pdfPageTransform, rasterizePdfImage, renderPdfPage } from './pdf';
+import { mul } from './affine';
 import { FontStore, ImageStore, inexactReason, Mat, Painter } from './render';
 import { BoundedRasterCache } from './rasterCache';
 import type { OutlineEntry, OutlineViewState } from '../src/outline';
@@ -259,7 +260,7 @@ function scheduleOutlineRefresh(): void {
     const targets = new Set(outlineEntries.map(entry => entry.target));
     const positions = new Map<string, { page: number; y: number; live: boolean }>();
     for (const page of targets.size ? model.pages.keys() : []) {
-      for (const destination of pageNavigation(model, page).destinations) {
+      for (const destination of pageNavigation(model, page, navigationFrame(page)?.transform).destinations) {
         if (!targets.has(destination.target)) continue;
         const previous = positions.get(destination.target);
         if (!previous || (!previous.live && destination.live)) positions.set(destination.target,
@@ -321,6 +322,8 @@ const pageGeometry = new Map<number, string>();
 const pageResources = new Map<number, number>();
 // Cache pixels at their original device resolution. Never resize a cached bitmap to fit.
 const backgrounds = new BoundedRasterCache<HTMLCanvasElement>();
+const pdfViewports = new WeakMap<HTMLCanvasElement, Mat>();
+const navigationFrames = new Map<number, { page: PageUpdate; geometry: string | undefined; transform?: Mat }>();
 const objectIds = new WeakMap<object, number>();
 let nextObjectId = 0;
 let documentGeneration = 0;
@@ -359,6 +362,7 @@ const observer = new IntersectionObserver(
       if (e.isIntersecting) visible.add(n);
       else {
         visible.delete(n);
+        navigationFrames.delete(n);
         invalidatePage(n);
         const canvas = e.target.querySelector('canvas')!;
         canvas.width = canvas.height = 0;
@@ -405,6 +409,7 @@ function layoutPages(): void {
     renderToken.set(i + 1, (renderToken.get(i + 1) ?? 0) + 1);
     pageGeometry.delete(i + 1);
     pageResources.delete(i + 1);
+    navigationFrames.delete(i + 1);
   }
   const k = cssScale();
   const dpr = window.devicePixelRatio || 1;
@@ -519,7 +524,7 @@ async function renderPage(n: number): Promise<void> {
         image.width = w; image.height = h;
         const context = image.getContext('2d')!;
         context.fillStyle = '#fff'; context.fillRect(0, 0, w, h);
-        await renderPdfPage(doc, n, context, w, h);
+        pdfViewports.set(image, await renderPdfPage(doc, n, context, w, h));
         return image;
       });
     } catch (e) {
@@ -574,7 +579,11 @@ async function renderPage(n: number): Promise<void> {
     if (owned.size) return Math.min(...owned);
   });
   renderTextLayer(el.querySelector<HTMLElement>('.text-layer')!, words, k);
+  const pdfViewport = pdfViewports.get(background);
+  navigationFrames.set(n, { page: pu, geometry: pageGeometry.get(n),
+    transform: pdfViewport && navigationTransform(pdfViewport, hSp, k * dpr) });
   renderReferenceLinks(el, n, k);
+  scheduleOutlineRefresh();
   const badge = el.querySelector<HTMLElement>('.badge')!;
   if (usePdf && !pdfFailed) {
     badge.hidden = false;
@@ -745,6 +754,7 @@ function setFollowUi(v: FollowCursorMode): void {
 setFollowUi(follow);
 
 function reveal(page: number, x: number, y: number, force: boolean, targetRect?: Rect): void {
+  referenceRequest++;
   const el = pageEls()[page - 1];
   if (!el) return;
   const k = cssScale();
@@ -772,7 +782,7 @@ function reveal(page: number, x: number, y: number, force: boolean, targetRect?:
 /** Transparent controls use the extractor's real link rectangles; text stays on the native canvas. */
 function renderReferenceLinks(el: HTMLElement, page: number, k: number): void {
   el.querySelector('.reference-links')?.remove();
-  const links = pageNavigation(model, page).links;
+  const links = pageNavigation(model, page, navigationFrame(page)?.transform).links;
   if (!links.length) return;
   const layer = document.createElement('div');
   layer.className = 'reference-links';
@@ -796,16 +806,67 @@ function renderReferenceLinks(el: HTMLElement, page: number, k: number): void {
   el.appendChild(layer);
 }
 
+function navigationFrame(page: number) {
+  const frame = navigationFrames.get(page);
+  return frame?.page === model.pages.get(page) && frame?.geometry === pageGeometry.get(page) ? frame : undefined;
+}
+
+function navigationTransform(viewport: Mat, heightSp: number, pixelsPerSp: number): Mat {
+  // TeX is top-down in sp; PDF is bottom-up in big points, then PDF.js rotates/crops it.
+  return mul([1 / pixelsPerSp, 0, 0, 1 / pixelsPerSp, 0, 0],
+    mul(viewport, [1 / SP_PER_BP, 0, 0, -1 / SP_PER_BP, 0, heightSp / SP_PER_BP]));
+}
+
+let referenceRequest = 0;
 function followReference(target: string): boolean {
-  const destination = findDestination(model, target);
+  const request = ++referenceRequest;
+  const destination = findDestination(model, target, page => navigationFrame(page)?.transform);
   if (destination) {
-    readingHistory.remember(readingPosition());
-    reveal(destination.page, destination.x, destination.y, true, destination.rect);
-    updatePageNo();
+    void followDestination(target, destination, request);
     return true;
   }
   else showToast('The referenced location is not available in this preview. Recompile to refresh the links.', 3500);
   return false;
+}
+
+async function followDestination(target: string, destination: NonNullable<ReturnType<typeof findDestination>>, request: number): Promise<void> {
+  const page = destination.page, pu = model.pages.get(page)!;
+  const generation = documentGeneration;
+  const current = () => request === referenceRequest && generation === documentGeneration && model.pages.get(page) === pu;
+  if (!destination.live && !navigationFrame(page)) {
+    let transform: Mat | undefined;
+    const needsPdf = () => {
+      const hidden = model.hiddenLines(page);
+      return !pu.exact || inexactReason(pu.dl, fonts, images, pu.dl.lines.filter((_, i) => !hidden.has(i))) !== undefined;
+    };
+    const requiredPdf = pagePdfSerial.get(page) ?? 0;
+    if (needsPdf()) {
+      if (pdfSerialLoaded < requiredPdf && Number.isFinite(requiredPdf)) await pdfOpening;
+      if (!current()) return;
+      const doc = pdfDoc;
+      if (doc && page <= pdfPages && pdfSerialLoaded >= requiredPdf) {
+        const scale = cssScale() * (window.devicePixelRatio || 1);
+        const [width, height] = pageSizeSp(page);
+        const box = pageBox(width, height, scale, 1);
+        try {
+          transform = navigationTransform(await pdfPageTransform(doc, page, box.pixelWidth, box.pixelHeight), height, scale);
+        } catch (error) { post({ type: 'log', message: `pdf navigation ${page}: ${String(error)}` }); }
+        if (!current() || doc !== pdfDoc || scale !== cssScale() * (window.devicePixelRatio || 1)) return;
+        // Painting or resource loading may have switched the page back to native meanwhile.
+        const frame = navigationFrame(page);
+        if (frame) transform = frame.transform;
+        else if (!needsPdf()) transform = undefined;
+      }
+    }
+    const resolved = findDestination(model, target, n => n === page ? transform : navigationFrame(n)?.transform);
+    if (!resolved) return;
+    destination = resolved;
+  }
+  if (!current()) return;
+  const before = readingPosition(), top = viewport.scrollTop, left = viewport.scrollLeft;
+  reveal(destination.page, destination.x, destination.y, true, destination.rect);
+  if (Math.abs(viewport.scrollTop - top) > 1 || Math.abs(viewport.scrollLeft - left) > 1) readingHistory.remember(before);
+  updatePageNo();
 }
 
 function readingPosition(): ReadingPosition {
@@ -814,6 +875,7 @@ function readingPosition(): ReadingPosition {
 }
 
 function navigateReading(direction: NavigationDirection): void {
+  referenceRequest++;
   lastReferenceClick = undefined;
   if (!model.pagesTotal) return;
   closePageJump();
@@ -915,6 +977,7 @@ pageJump.addEventListener('submit', e => {
     pageInput.reportValidity();
     return;
   }
+  referenceRequest++;
   readingHistory.remember(readingPosition());
   lastReferenceClick = undefined;
   closePageJump(true);
@@ -1207,6 +1270,7 @@ window.addEventListener('message', (ev: MessageEvent<HostToWebview>) => {
       break;
     case 'reset':
       documentGeneration++;
+      referenceRequest++;
       pdfSerial++;
       backgrounds.clear();
       fonts.clear();
@@ -1214,6 +1278,7 @@ window.addEventListener('message', (ev: MessageEvent<HostToWebview>) => {
       if (spareCanvas) { spareCanvas.width = 0; spareCanvas.height = 0; spareCanvas = undefined; }
       pageGeometry.clear();
       pageResources.clear();
+      navigationFrames.clear();
       lastReferenceClick = undefined;
       readingHistory.clear();
       setHasDocument(false);

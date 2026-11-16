@@ -106,3 +106,34 @@ test('PDF cleanup and failed opens preserve other documents on the shared worker
   assert.equal(ports.length, 2, 'all documents must share one worker connection');
   assert.equal(bytes.byteLength, Buffer.byteLength(context.pdf.twoPagePdf()), 'worker transfers must not consume the caller bytes');
 });
+
+test('PDF navigation uses the same fitted Rotate/CropBox/UserUnit viewport as painting', async () => {
+  const context = { pdfjs, Uint8Array };
+  vm.runInNewContext(bundle.outputFiles[0].text, context);
+  for (const [attributes, expected] of [
+    ['/Rotate 90', [0, 0.5, 0.5, 0, 0, 0]],
+    ['/CropBox [0 100 200 300]', [1, 0, 0, -1, 0, 300]],
+    ['/Rotate 270 /CropBox [0 100 200 300] /UserUnit 2', [0, -1, -1, 0, 300, 200]],
+  ]) {
+    // Generate a complete synthetic PDF in memory, with valid byte offsets.
+    const objects = ['<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] ${attributes} /Resources << >> >>`];
+    let text = '%PDF-1.7\n';
+    const offsets = objects.map((object, i) => { const offset = text.length; text += `${i + 1} 0 obj\n${object}\nendobj\n`; return offset; });
+    const xref = text.length;
+    text += 'xref\n0 4\n0000000000 65535 f \n' + offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('') +
+      `trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+    const doc = await context.pdf.openPdf(new Uint8Array(Buffer.from(text)));
+    try {
+      const page = await doc.getPage(1);
+      let painted;
+      page.render = ({ viewport }) => { painted = viewport.transform; return { promise: Promise.resolve() }; };
+      const matrix = await context.pdf.renderPdfPage(doc, 1, { setTransform() {} }, 200, 400);
+      assert.ok(matrix, 'painting must expose its actual viewport transform');
+      assert.deepEqual(Array.from(matrix), painted);
+      assert.deepEqual(Array.from(await context.pdf.pdfPageTransform(doc, 1, 200, 400)), painted);
+      assert.deepEqual(painted.map(n => n || 0), expected, attributes);
+    } finally { await doc.destroy(); }
+  }
+});

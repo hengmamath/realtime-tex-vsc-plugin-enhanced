@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.17
+
+- Bind PDF fallback and restored previews to the immutable PDF snapshot of the accepted layout, retaining it through pending and failed compiles.
+- Align PDF fallback links and destinations with rotated and cropped pages while preserving native and live preview coordinates.
+- Keep reading history and forward navigation intact when an internal link does not move the preview.
+- Automatically clean default build caches only after 30 days without use. Protect open sessions, running engines, custom build locations and source files; give legacy caches and crashed sessions a full retention period before removal.
+- Retain source navigation, live rendering, snapshot generation and the complete paired engine `0.0.5+live.24`.
+
 ## 0.1.16
 
 - Keep stretched proof spacing stable while typing ordinary glyphs with different ink heights or descenders. Preserve current baselines when the changed rows fit without adding overlap, including after stale layouts; retain full-layout correction and clearance checks.

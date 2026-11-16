@@ -16,7 +16,11 @@ const bundle = await build({
     build.onLoad({ filter: /.*/, namespace: 'stub' }, ({ path }) => ({ resolveDir: root, loader: 'js', contents: path === 'pdf' ? `
       export const initPdfWorker = async () => {};
       export const openPdf = data => globalThis.testOpenPdf(data);
-      export const renderPdfPage = async (doc, page, context) => { await doc.render?.(); context.canvas.pixels = doc.id; };
+      export const pdfPageTransform = async (doc, page, width, height) => doc.transform(page, width, height);
+      export const renderPdfPage = async (doc, page, context, width, height) => {
+        await doc.render?.(page); context.canvas.pixels = doc.id;
+        return pdfPageTransform(doc, page, width, height);
+      };
       export const rasterizePdfImage = (data, page) => globalThis.testRasterizePdfImage(data, page);
     ` : `
       export { ImageStore, inexactReason } from './webview/render';
@@ -173,9 +177,11 @@ function harness() {
       await Promise.resolve();
     }
   };
-  const resolve = (index, render) => {
+  const resolve = (index, render, options = {}) => {
     const { id } = opens[index];
-    opens[index].resolve({ id: `PDF ${id}`, numPages: 1, render, destroy: async () => { destroyed.push(id); } });
+    opens[index].resolve({ id: `PDF ${id}`, numPages: 1, render,
+      transform: (_page, width, height) => [width / 1000 * 1.00375, 0, 0, -height / 1000 * 1.00375, 0, height],
+      destroy: async () => { destroyed.push(id); }, ...options });
   };
   const snapshot = () => {
     const page = elements.get('pages').children[0];
@@ -208,6 +214,208 @@ const page = x => ({ page: 1, exact: false, dl: {
 } });
 const layout = (x, pdf) => ({ type: 'layout', pages: [page(x)], pagesTotal: 1,
   placements: [], keepFromRevision: null, pdf: pdf === null ? null : new Uint8Array([pdf]) });
+
+test('following an already visible reference does not consume back history or clear forward history', async () => {
+  const h = harness(), message = layout(100, null);
+  message.pages[0].dl.other = [
+    ['D', 'name:equation.1', 100 * SP, 400 * SP],
+    ['D', 'name:equation.2', 100 * SP, 700 * SP],
+  ];
+  message.pages[0].dl.lines[0].items.push(['L', 'name:equation.2', 200 * SP, 100 * SP, 20 * SP, 10 * SP]);
+  h.send(message);
+  await h.flush();
+  const pages = h.elements.get('pages'), viewport = h.elements.get('viewport');
+  const links = pages.children[0].querySelector('.reference-links').children;
+  let timeStamp = 0;
+  const follow = index => pages.listeners.get('click')({ target: links[index], detail: 1,
+    timeStamp: timeStamp += 1000, clientX: 100, clientY: 100 });
+  const origin = viewport.scrollTop;
+  follow(0);
+  const first = viewport.scrollTop;
+  assert.notEqual(first, origin);
+  follow(0);
+  assert.equal(viewport.scrollTop, first);
+  h.send({ type: 'navigate', direction: 'back' });
+  assert.equal(viewport.scrollTop, origin, 'one Back must undo the real jump');
+  h.send({ type: 'navigate', direction: 'forward' });
+  follow(1);
+  const second = viewport.scrollTop;
+  h.send({ type: 'navigate', direction: 'back' });
+  assert.equal(viewport.scrollTop, first);
+  follow(0);
+  h.send({ type: 'navigate', direction: 'forward' });
+  assert.equal(viewport.scrollTop, second, 'a no-op must leave the forward destination available');
+});
+
+test('references clamped to the same page edge do not add a second history entry', async () => {
+  const h = harness(), message = layout(100, null);
+  message.pages[0].dl.other = [['D', 'name:equation.1', 100 * SP, 800 * SP]];
+  const viewport = h.elements.get('viewport');
+  viewport.scrollTo = ({ top }) => { viewport.scrollTop = Math.max(0, Math.min(100, top)); };
+  h.send(message);
+  await h.flush();
+  const target = h.elements.get('pages').children[0].querySelector('.reference-links').children[0];
+  referenceClick(h, target);
+  assert.equal(viewport.scrollTop, 100);
+  h.send({ ...layout(100, null), pages: [{ ...message.pages[0],
+    dl: { ...message.pages[0].dl, other: [['D', 'name:equation.1', 100 * SP, 900 * SP]] } }] });
+  await h.flush();
+  const next = h.elements.get('pages').children[0].querySelector('.reference-links').children[0];
+  h.elements.get('pages').listeners.get('click')({ target: next, detail: 1, timeStamp: 3000, clientX: 100, clientY: 100 });
+  h.send({ type: 'navigate', direction: 'back' });
+  assert.equal(viewport.scrollTop, 0, 'different coordinates clamped to the same edge are still a no-op');
+});
+
+const rotatedPdf = (_page, width) => [0, width / 2000 * 1.00375, width / 2000 * 1.00375, 0, width / 2, 0];
+const referenceClick = (h, link) => h.elements.get('pages').listeners.get('click')({ target: link,
+  detail: 1, timeStamp: 1000, clientX: 100, clientY: 100 });
+
+test('PDF hotspots and destination highlights follow painted geometry through cache reuse and native fallback', async () => {
+  const h = harness(), message = layout(100, 1);
+  message.pages[0].dl.other = [['D', 'name:equation.1', 100 * SP, 400 * SP]];
+  h.send(message);
+  let renders = 0;
+  h.resolve(0, () => { renders++; }, { transform: rotatedPdf });
+  await h.flush();
+  const p = h.elements.get('pages').children[0];
+  const assertRotated = (dpr = 1) => {
+    const width = p.querySelector('canvas').width / dpr;
+    const link = p.querySelector('.reference-links').children[0];
+    assert.ok(Math.abs(parseFloat(link.style.left) - (0.945 * width - 2)) < 0.001);
+    assert.ok(Math.abs(parseFloat(link.style.top) - (0.05 * width - 2)) < 0.001);
+    return link;
+  };
+  referenceClick(h, assertRotated());
+  const marker = p.querySelector('.marker'), width = p.querySelector('canvas').width;
+  assert.ok(Math.abs(parseFloat(marker.style.left) - (0.794 * width - 6)) < 0.001);
+  assert.ok(Math.abs(parseFloat(marker.style.top) - (0.05 * width - 4)) < 0.001);
+  assert.ok(Math.abs(parseFloat(marker.style.height) - (0.06 * width + 8)) < 0.001);
+  await h.flush();
+  assert.ok(Math.abs(h.elements.get('viewport').scrollTop - (16 + 0.05 * p.querySelector('canvas').width - 245)) < 0.001);
+  h.intersection.listener([{ target: p, isIntersecting: false }]);
+  h.intersection.listener([{ target: p, isIntersecting: true }]);
+  await h.flush();
+  assertRotated();
+  assert.equal(renders, 1, 'reused PDF pixels must retain their navigation transform');
+  h.click(h.elements.get('zoomIn'));
+  await h.flush();
+  assertRotated();
+  h.resize(2);
+  await h.flush();
+  assertRotated(2);
+  h.send(layout(100, 2));
+  await h.flush();
+  assertRotated(2);
+  h.opens[1].reject(new Error('synthetic invalid PDF'));
+  await h.flush();
+  assert.equal(h.snapshot().pixels, 'native');
+  assert.ok(parseFloat(h.snapshot().linkLeft) < 150, 'native fallback must discard the old rotation');
+});
+
+test('a reference to an unpainted PDF page resolves its geometry without rasterizing it', async () => {
+  const h = harness(), message = layout(100, 1), painted = [];
+  message.pages.push({ ...page(100), page: 2 });
+  message.pages[1].dl.other = [['D', 'name:equation.1', 100 * SP, 400 * SP]];
+  message.pagesTotal = 2;
+  h.send(message);
+  const target = h.elements.get('pages').children[1];
+  h.intersection.listener([{ target, isIntersecting: false }]);
+  h.resolve(0, n => painted.push(n), { numPages: 2, transform: rotatedPdf });
+  await h.flush();
+  referenceClick(h, h.elements.get('pages').children[0].querySelector('.reference-links').children[0]);
+  await h.flush();
+  assert.deepEqual(painted, [1]);
+  assert.ok(Math.abs(h.elements.get('viewport').scrollTop - (target.offsetTop + target.offsetWidth * 0.05 - 245)) < 0.001);
+});
+
+test('a completed native fallback overrides a pending PDF destination lookup', async () => {
+  const h = harness(), message = layout(100, 1), geometry = deferred();
+  message.pages.push({ ...page(100), page: 2 });
+  message.pages[1].dl.other = [['D', 'name:equation.1', 100 * SP, 400 * SP]];
+  message.pagesTotal = 2;
+  h.send(message);
+  const target = h.elements.get('pages').children[1];
+  h.intersection.listener([{ target, isIntersecting: false }]);
+  h.resolve(0, n => { if (n === 2) throw new Error('synthetic render failure'); },
+    { numPages: 2, transform: (n, width) => n === 2 ? geometry.promise : rotatedPdf(n, width) });
+  await h.flush();
+  referenceClick(h, h.elements.get('pages').children[0].querySelector('.reference-links').children[0]);
+  await h.flush();
+  h.intersection.listener([{ target, isIntersecting: true }]);
+  await h.flush();
+  assert.equal(target.querySelector('canvas').pixels, 'native');
+  geometry.resolve(rotatedPdf(2, target.offsetWidth));
+  await h.flush();
+  assert.ok(Math.abs(h.elements.get('viewport').scrollTop - (target.offsetTop + 400 * 4 / 3 / 1.00375 - 245)) < 0.001);
+});
+
+test('an offscreen PDF destination follows native geometry when its missing image becomes available', async () => {
+  const h = harness(), message = layout(100, 1);
+  message.pages[0].exact = true;
+  message.pages[0].dl.other = [['D', 'name:equation.1', 100 * SP, 400 * SP]];
+  message.pages[0].dl.lines[0].items = [['L', 'name:equation.1', 100 * SP, 100 * SP, 20 * SP, 10 * SP],
+    ['i', 1, 100 * SP, 200 * SP, 10 * SP, 10 * SP]];
+  message.pages[0].dl.images_info = { 1: { file: 'fixture.pdf', page: 1 } };
+  h.send({ type: 'resources', fonts: [], images: [['fixture.pdf', { kind: 'missing', reason: 'not loaded' }]] });
+  h.send(message);
+  h.resolve(0, undefined, { transform: rotatedPdf });
+  await h.flush();
+  const p = h.elements.get('pages').children[0];
+  h.intersection.listener([{ target: p, isIntersecting: false }]);
+  h.send({ type: 'resources', fonts: [], images: [['fixture.pdf', { kind: 'pdf', data: new Uint8Array([1]) }]] });
+  referenceClick(h, p.querySelector('.reference-links').children[0]);
+  h.intersection.listener([{ target: p, isIntersecting: true }]);
+  await h.flush();
+  assert.equal(h.snapshot().pixels, 'native');
+  assert.ok(Math.abs(h.elements.get('viewport').scrollTop - (p.offsetTop + 400 * 4 / 3 / 1.00375 - 245)) < 0.001);
+});
+
+test('a failed PDF open still jumps to the latest live destination', async () => {
+  const h = harness(), message = layout(100, 1);
+  message.pages[0].exact = true;
+  message.pages[0].dl.lines[0].items = [message.pages[0].dl.lines[0].items[0]];
+  message.pages.push({ ...page(100), page: 2 });
+  message.pages[1].dl.other = [['D', 'name:equation.1', 100 * SP, 400 * SP]];
+  message.pagesTotal = 2;
+  h.send(message);
+  await h.flush();
+  referenceClick(h, h.elements.get('pages').children[0].querySelector('.reference-links').children[0]);
+  const live = page(100).dl;
+  live.other = [];
+  live.lines[0].items = [['D', 'name:equation.1', 100 * SP, 100 * SP]];
+  h.send({ type: 'paragraph', parId: 5, revision: 2, dl: live,
+    fragments: [{ page: 2, first_line: 1, last_line: 1, x: 0, xs: [0], baselines: [700 * SP], approximate: false }] });
+  h.opens[0].reject(new Error('synthetic invalid PDF'));
+  await h.flush();
+  const target = h.elements.get('pages').children[1];
+  assert.ok(Math.abs(h.elements.get('viewport').scrollTop - (target.offsetTop + 700 * 4 / 3 / 1.00375 - 245)) < 0.001);
+});
+
+test('pending offscreen PDF navigation cannot override newer navigation or a replacement document', async () => {
+  for (const action of ['source', 'back', 'reset', 'layout']) {
+    const h = harness(), message = layout(100, 1), geometry = deferred();
+    message.pages.push({ ...page(100), page: 2 });
+    message.pages[1].dl.other = [['D', 'name:equation.1', 100 * SP, 400 * SP]];
+    message.pagesTotal = 2;
+    h.send(message);
+    const target = h.elements.get('pages').children[1];
+    h.intersection.listener([{ target, isIntersecting: false }]);
+    h.resolve(0, undefined, { numPages: 2, transform: (n, width) => n === 2 ? geometry.promise : rotatedPdf(n, width) });
+    await h.flush();
+    referenceClick(h, h.elements.get('pages').children[0].querySelector('.reference-links').children[0]);
+    await h.flush();
+    assert.equal(h.elements.get('viewport').scrollTop, 0, 'a pending lookup must not navigate or add history');
+    if (action === 'source') h.send({ type: 'reveal', page: 1, x: 0, y: 500 * SP, force: true });
+    else if (action === 'back') h.send({ type: 'navigate', direction: 'back' });
+    else if (action === 'reset') h.send({ type: 'reset' });
+    else h.send(layout(100, null));
+    const expected = h.elements.get('viewport').scrollTop;
+    geometry.resolve(rotatedPdf(2, target.offsetWidth));
+    await h.flush();
+    assert.equal(h.elements.get('viewport').scrollTop, expected, action);
+    assert.equal(h.elements.get('navBack').disabled, true, 'canceled navigation must not add history');
+  }
+});
 
 test('activating a preview web link requests the exact URL from the host', async () => {
   const h = harness();

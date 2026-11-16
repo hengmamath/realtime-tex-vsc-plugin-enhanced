@@ -14,10 +14,10 @@ const work = await fs.mkdtemp(path.join(os.tmpdir(), 'rtex-panel-test-'));
 after(() => fs.rm(work, { recursive: true, force: true }));
 const bundle = path.join(work, 'panel.cjs');
 await build({ absWorkingDir: root, stdin: { resolveDir: root,
-  contents: "export { PreviewPanel } from './src/preview/panel'; export { commands } from 'vscode';" }, outfile: bundle,
+  contents: "export { PreviewPanel } from './src/preview/panel'; export { PreviewDelivery } from './src/preview/delivery'; export { commands } from 'vscode';" }, outfile: bundle,
   bundle: true, platform: 'node', format: 'cjs', target: 'node18', logLevel: 'silent',
   alias: { vscode: './test/bench/vscodeShim.ts' } });
-const { PreviewPanel, commands } = createRequire(import.meta.url)(bundle);
+const { PreviewPanel, PreviewDelivery, commands } = createRequire(import.meta.url)(bundle);
 
 function deferred() {
   let resolve;
@@ -182,6 +182,85 @@ async function outlineHarness() {
     placements: [], keepFromRevision: null, layoutVersion: version, pdfPath: session.pdfPath });
   return { directory, panel, session, posts, saves, layouts, layout };
 }
+
+test('replay keeps the accepted PDF and outline when the main alias advances during resource loading', async t => {
+  const h = await outlineHarness();
+  const accepted = Buffer.from('%PDF-1.7\n%accepted layout 7\n%%EOF\n');
+  const newer = Buffer.from('%PDF-1.7\n%pending layout 8\n%%EOF\n');
+  Object.assign(h.session, { layoutVersion: 7, layoutPdfPath: path.join(h.directory, 'layout-7.pdf') });
+  Object.assign(h.session.model, { hasLayout: true, pagesTotal: 1, overlays: new Map(), placements: new Map() });
+  h.session.model.pages.get(1).exact = true;
+  await fs.writeFile(h.session.layoutPdfPath, accepted);
+  await fs.writeFile(h.session.pdfPath, accepted);
+  for (const [slot, pdf, title] of [[0, accepted, 'Accepted title'], [1, newer, 'Pending title']]) {
+    const directory = path.join(h.directory, `pass-${slot}`);
+    await fs.mkdir(directory);
+    await fs.writeFile(path.join(directory, 'main.pdf'), pdf);
+    await fs.writeFile(path.join(directory, 'main.rtex.json'), '{}');
+    await fs.writeFile(path.join(directory, 'main.out'), `\\BOOKMARK [1][-]{section.1}{${title}}{}`);
+  }
+  const resources = deferred(), started = deferred(), displayed = [], errors = [];
+  const delivery = new PreviewDelivery({
+    prepare: async () => { started.resolve(); await resources.promise; return true; },
+    readPdf: (file, signal) => fs.readFile(file, { signal }),
+    post: message => h.posts.push(message),
+    didLayout: input => {
+      displayed.push(input);
+      h.panel.outlineJob.displayed = true;
+      h.panel.publishOutline();
+    },
+    error: error => errors.push(error),
+  });
+  t.after(() => { resources.resolve(); delivery.dispose(); h.panel.cancelOutline(); });
+  Object.assign(h.panel, { delivery, sentFonts: new Set(), sentImages: new Set(), missing: new Set(),
+    postConfig() {}, postStatus() {}, postScreen() {} });
+  h.panel.ctx.workspaceState.get = () => undefined;
+  h.panel.replay();
+  await started.promise;
+  // The engine publishes this alias before the next LayoutUpdate reaches the host.
+  await fs.writeFile(h.session.pdfPath, newer);
+  resources.resolve();
+  await untilOutline(() => displayed.length === 1, 'the replay must finish after resource loading');
+  assert.deepEqual(errors, []);
+  assert.deepEqual(Buffer.from(h.posts.find(message => message.type === 'layout').pdf), accepted);
+  assert.equal(displayed[0].layoutVersion, 7);
+  assert.equal(displayed[0].pdfPath, h.session.layoutPdfPath);
+  await untilOutline(() => h.posts.some(message => message.type === 'outline'), 'matching outline metadata must finish');
+  assert.equal(h.posts.find(message => message.type === 'outline').entries[0].title, 'Accepted title');
+});
+
+test('a new engine session cancels pending delivery before snapshot names can be reused', async t => {
+  const h = await outlineHarness();
+  const snapshot = path.join(h.directory, 'layout-1.pdf');
+  const old = Buffer.from('%PDF-1.7\n%old engine\n%%EOF\n');
+  const newer = Buffer.from('%PDF-1.7\n%new engine\n%%EOF\n');
+  await fs.writeFile(snapshot, old);
+  const resources = deferred(), started = deferred(), errors = [];
+  const delivery = new PreviewDelivery({
+    prepare: async () => { started.resolve(); await resources.promise; return true; },
+    readPdf: (file, signal) => fs.readFile(file, { signal }),
+    post: message => h.posts.push(message), error: error => errors.push(error),
+  });
+  t.after(() => { resources.resolve(); delivery.dispose(); h.panel.cancelOutline(); });
+  Object.assign(h.panel, { delivery, ready: true });
+  h.session.model.hasLayout = true;
+  h.panel.deliverLayout(h.session, { ...h.layout(1), pdfPath: snapshot });
+  await started.promise;
+  h.session.model.hasLayout = false;
+  h.panel.onOutput(h.session, { kind: 'dropOverlays' });
+  await fs.writeFile(snapshot, newer);
+  resources.resolve();
+  for (let i = 0; i < 8; i++) await outlineTick();
+  assert.equal(h.posts.filter(message => message.type === 'layout').length, 0,
+    'the old display list cannot be delivered with a replacement engine PDF');
+  assert.equal(h.panel.outlineJob, undefined, 'old metadata must be cancelled with its delivery');
+
+  h.session.model.hasLayout = true;
+  h.panel.deliverLayout(h.session, { ...h.layout(1), pdfPath: snapshot });
+  await untilOutline(() => h.posts.some(message => message.type === 'layout'), 'the replacement engine layout must arrive');
+  assert.deepEqual(Buffer.from(h.posts.find(message => message.type === 'layout').pdf), newer);
+  assert.deepEqual(errors, []);
+});
 
 test('outline metadata waits for its exact displayed layout without delaying delivery', async () => {
   const h = await outlineHarness();

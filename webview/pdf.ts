@@ -1,6 +1,7 @@
 // pdf.js: pages the live renderer cannot draw exactly (TikZ, specials, unsupported fonts) and
 // PDF images included with \includegraphics.
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
+import type { Mat } from './affine';
 
 let workerReady: Promise<void> | undefined;
 let worker: pdfjs.PDFWorker | undefined;
@@ -31,13 +32,23 @@ export async function openPdf(data: Uint8Array): Promise<PdfDoc> {
   }
 }
 
-/** Render page `n` (1-based) into `ctx`, scaled to `width`×`height` device pixels. */
-export async function renderPdfPage(doc: PdfDoc, n: number, ctx: CanvasRenderingContext2D, width: number, height: number): Promise<void> {
-  const page = await doc.getPage(n);
+function fittedViewport(page: pdfjs.PDFPageProxy, width: number, height: number) {
   const vp1 = page.getViewport({ scale: 1 });
-  const viewport = page.getViewport({ scale: Math.min(width / vp1.width, height / vp1.height) });
+  return page.getViewport({ scale: Math.min(width / vp1.width, height / vp1.height) });
+}
+
+/** Read offscreen destination geometry without rasterizing the page. */
+export async function pdfPageTransform(doc: PdfDoc, n: number, width: number, height: number): Promise<Mat> {
+  return fittedViewport(await doc.getPage(n), width, height).transform as Mat;
+}
+
+/** Render page `n` (1-based) and return its PDF-point to device-pixel transform. */
+export async function renderPdfPage(doc: PdfDoc, n: number, ctx: CanvasRenderingContext2D, width: number, height: number): Promise<Mat> {
+  const page = await doc.getPage(n);
+  const viewport = fittedViewport(page, width, height);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   await page.render({ canvasContext: ctx, viewport }).promise;
+  return viewport.transform as Mat;
 }
 
 /** Rasterize a PDF image (page `n`) for drawing with drawImage. */

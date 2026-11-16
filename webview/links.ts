@@ -2,7 +2,7 @@
 import type { DisplayList, Item, Line } from '../src/protocol';
 import { SP_PER_PT } from '../src/protocol';
 import type { OverlayRow, PreviewModel, Rect } from './model';
-import { type Mat, transformPoint, TransformState } from './affine';
+import { type Mat, mul, transformPoint, TransformState } from './affine';
 
 export interface LinkRect extends Rect { target: string }
 export interface Destination {
@@ -73,17 +73,17 @@ function intersects(r: Rect, b: readonly number[]): boolean {
   return r.x < b[2] && r.x + r.w > b[0] && r.y < b[3] && r.y + r.h > b[1];
 }
 
-function transformedLink(r: LinkRect, matrix: Mat): LinkRect | undefined {
+function transformedRect<T extends Rect>(r: T, matrix: Mat): T | undefined {
   const corners = [transformPoint(matrix, r.x, r.y), transformPoint(matrix, r.x + r.w, r.y),
     transformPoint(matrix, r.x, r.y + r.h), transformPoint(matrix, r.x + r.w, r.y + r.h)];
   const x = Math.min(...corners.map(p => p.x));
   const y = Math.min(...corners.map(p => p.y));
   const w = Math.max(...corners.map(p => p.x)) - x;
   const h = Math.max(...corners.map(p => p.y)) - y;
-  return [x, y, w, h].every(finite) && w > 0 && h > 0 ? { target: r.target, x, y, w, h } : undefined;
+  return [x, y, w, h].every(finite) && w > 0 && h > 0 ? { ...r, x, y, w, h } : undefined;
 }
 
-export function pageNavigation(model: PreviewModel, page: number): PageNavigation {
+export function pageNavigation(model: PreviewModel, page: number, pdfTransform?: Mat): PageNavigation {
   const out: PageNavigation = { links: [], destinations: [] };
   const pu = model.pages.get(page);
   if (!pu) return out;
@@ -95,7 +95,8 @@ export function pageNavigation(model: PreviewModel, page: number): PageNavigatio
       if (item[0] === 'M') transform.apply(item, dx, dy);
       else if (item[0] === 'L') {
         const raw = link(item, dx, dy);
-        const r = raw && transformedLink(raw, transform.matrix);
+        const matrix = !live && pdfTransform ? mul(pdfTransform, transform.matrix) : transform.matrix;
+        const r = raw && transformedRect(raw, matrix);
         if (r && (live || !masks.some(b => intersects(r, b)))) out.links.push(r);
       } else if (item[0] === 'D') {
         const d = destination(item, owner, dx, dy, live);
@@ -106,7 +107,10 @@ export function pageNavigation(model: PreviewModel, page: number): PageNavigatio
           const p = transformPoint(transform.matrix, d.x, d.y);
           if (finite(p.x) && finite(p.y)) {
             if (!owner) d.rect = { ...d.rect, x: p.x, y: p.y };
-            out.destinations.push({ ...d, ...p });
+            if (!live && pdfTransform) {
+              const rect = transformedRect(d.rect, pdfTransform);
+              if (rect) out.destinations.push({ ...d, ...transformPoint(pdfTransform, p.x, p.y), rect });
+            } else out.destinations.push({ ...d, ...p });
           }
         }
       }
@@ -142,10 +146,10 @@ export function pageNavigation(model: PreviewModel, page: number): PageNavigatio
   return out;
 }
 
-export function findDestination(model: PreviewModel, target: string): (Destination & { page: number }) | undefined {
+export function findDestination(model: PreviewModel, target: string, pdfTransform?: (page: number) => Mat | undefined): (Destination & { page: number }) | undefined {
   let background: (Destination & { page: number }) | undefined;
   for (let page = 1; page <= model.pagesTotal; page++) {
-    for (const d of pageNavigation(model, page).destinations) {
+    for (const d of pageNavigation(model, page, pdfTransform?.(page)).destinations) {
       if (d.target !== target) continue;
       if (d.live) return { ...d, page };
       background ??= { ...d, page };

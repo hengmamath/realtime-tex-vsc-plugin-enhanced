@@ -100,6 +100,30 @@ export function buildDirFor(ctx: vscode.ExtensionContext, mainFile: string): str
   return path.join(base, 'build', id);
 }
 
+/** Explicit build locations belong to the user, even if they resemble a default path. */
+export function managedBuildRoot(ctx: vscode.ExtensionContext, mainFile: string): string | undefined {
+  if (cfg(vscode.Uri.file(mainFile)).get<string>('buildDir', '').trim()) return;
+  return path.join(ctx.storageUri?.fsPath ?? ctx.globalStorageUri.fsPath, 'build');
+}
+
+/** Protect configured locations even with auto-start off and no Session yet. */
+export function customBuildDirs(ctx: vscode.ExtensionContext): string[] {
+  const dirs = new Set<string>();
+  const add = (scope?: vscode.Uri, mainDir?: string) => {
+    const configured = expandHome(cfg(scope).get<string>('buildDir', '').trim());
+    if (path.isAbsolute(configured)) dirs.add(configured);
+    else if (configured && mainDir) dirs.add(path.resolve(mainDir, configured));
+  };
+  add();
+  for (const folder of vscode.workspace.workspaceFolders ?? []) add(folder.uri);
+  for (const doc of vscode.workspace.textDocuments) {
+    if (doc.uri.scheme === 'file') add(doc.uri, path.dirname(doc.uri.fsPath));
+  }
+  const lastMain = ctx.workspaceState.get<string>('realtimeTex.lastMainFile');
+  if (lastMain) add(vscode.Uri.file(lastMain), path.dirname(lastMain));
+  return [...dirs];
+}
+
 export function exportPathFor(mainFile: string): string {
   const tmpl = cfg(vscode.Uri.file(mainFile)).get<string>('exportPath', '${mainDir}/${mainName}.pdf') || '${mainDir}/${mainName}.pdf';
   const mainDir = path.dirname(mainFile);

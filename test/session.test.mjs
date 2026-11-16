@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const { outputFiles } = await build({ absWorkingDir: root,
   stdin: { contents: "export { Session } from './src/session'; export * as vscode from './test/bench/vscodeShim';", resolveDir: root, loader: 'ts' },
   bundle: true, write: false, platform: 'node', format: 'cjs', target: 'node18', logLevel: 'silent',
-  alias: { vscode: './test/bench/vscodeShim.ts' }, external: ['./config', './rtexProcess', 'fs', 'child_process'] });
+  alias: { vscode: './test/bench/vscodeShim.ts' }, external: ['./config', './buildCache', './rtexProcess', 'fs', 'child_process'] });
 const require = createRequire(import.meta.url);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
@@ -26,10 +26,17 @@ async function until(check) {
   assert.ok(check(), 'expected asynchronous work to begin');
 }
 
-function harness(t, project = '/synthetic', buildDir = path.join(project, 'build')) {
-  const processes = [], watchers = [], outputs = [];
+function harness(t, project = '/synthetic', buildDir = path.join(project, 'build'), cacheRoot = undefined) {
+  const processes = [], watchers = [], outputs = [], leases = [], preserved = [];
+  const cache = { discoverBuildCacheRoots: async () => [],
+    preserveCustomBuildCaches: async (_roots, directory) => { preserved.push(directory); },
+    async holdBuildCache(root, directory) {
+    const lease = { root, directory, released: false, async release() { this.released = true; } };
+    leases.push(lease);
+    return lease;
+  } };
   const io = { ...fs.promises, readFileSync: fs.readFileSync, mkdir: async () => undefined };
-  const config = { buildDirFor: () => buildDir, debugDir: () => undefined,
+  const config = { buildDirFor: () => buildDir, managedBuildRoot: () => cacheRoot, debugDir: () => undefined,
     engineArgs: () => [], processEnv: () => ({}), resolveServer: () => ({ path: '/fake/rtex', version: 'test' }),
     exportPathFor: () => path.join(project, 'export.pdf') };
   class RtexProcess extends EventEmitter {
@@ -51,6 +58,7 @@ function harness(t, project = '/synthetic', buildDir = path.join(project, 'build
   const context = vm.createContext({ module: { exports: {} }, Buffer, process, console, setTimeout, clearTimeout, setInterval, clearInterval,
     require(id) {
       if (id === './config') return config;
+      if (id === './buildCache') return cache;
       if (id === './rtexProcess') return { RtexProcess };
       if (id === 'fs') return { ...fs, readFileSync: (...args) => io.readFileSync(...args), promises: io };
       if (id === 'child_process') return { execFile: (_cmd, _args, _opts, cb) => cb(null, 'test') };
@@ -65,17 +73,114 @@ function harness(t, project = '/synthetic', buildDir = path.join(project, 'build
     watchers.push(watcher);
     return watcher;
   };
-  const ctx = { extensionUri: vscode.Uri.file(root) };
+  const ctx = { extensionUri: vscode.Uri.file(root), globalStorageUri: vscode.Uri.file('/synthetic/storage') };
   const diagnostics = new vscode.DiagnosticCollection();
   const session = new Session(ctx, path.join(project, 'main.tex'), { appendLine() {} }, diagnostics);
   session.onOutput(output => outputs.push(output));
   t.after(() => { session.dispose(); for (const proc of processes) proc.stopGate?.resolve(); });
-  return { session, processes, watchers, outputs, diagnostics, io, config, vscode };
+  return { session, processes, watchers, outputs, diagnostics, io, config, vscode, cache, leases, preserved };
 }
+
+test('cache protection spans restarts, stopped previews and unfinished engine shutdown', async t => {
+  const h = harness(t, '/synthetic', '/managed/build/cache', '/managed/build');
+  await h.session.start();
+  assert.equal(h.leases.length, 1);
+  const lease = h.leases[0];
+  assert.equal(lease.directory, h.session.buildDir);
+  await h.session.stop();
+  assert.equal(lease.released, false, 'a stopped preview can still read its cached PDF');
+  await h.session.start();
+  assert.equal(h.leases.length, 1, 'restart retains the same protection');
+  const proc = h.processes.at(-1);
+  proc.stopGate = deferred();
+  h.session.dispose();
+  await tick();
+  assert.equal(lease.released, false, 'shutdown must finish before the cache becomes unused');
+  proc.stopGate.resolve();
+  await h.session.stop();
+  assert.equal(lease.released, true);
+});
+
+test('stop and dispose cancel startup while waiting for cache protection', async t => {
+  for (const action of ['stop', 'dispose']) {
+    const h = harness(t, '/synthetic', '/managed/build/cache', '/managed/build');
+    const gate = deferred();
+    let waiting = false, released = false;
+    h.cache.holdBuildCache = async () => {
+      waiting = true;
+      await gate.promise;
+      return { async release() { released = true; } };
+    };
+    const starting = h.session.start();
+    await until(() => waiting);
+    assert.equal(h.processes.length, 0);
+    await h.session[action]();
+    gate.resolve();
+    await starting;
+    assert.equal(released, true);
+    assert.equal(h.processes.length, 0);
+  }
+});
+
+test('custom build locations do not acquire managed-cache protection', async t => {
+  const h = harness(t);
+  await h.session.start();
+  assert.equal(h.processes.length, 1);
+  assert.equal(h.leases.length, 0);
+  assert.deepEqual(h.preserved, [h.session.buildDir]);
+});
 
 const layout = { event: 'LayoutUpdate', versions: { layout_version: 1 }, pages_total: 1,
   pages_changed: [{ page: 1, dl: { fonts: {}, lines: [], other: [], flags: [] } }], placements: [],
   eligible_paragraphs: [], convergence: { state: 'Converged' }, compile: { state: 'Ok' }, source_revision: 1, wall_ms: 1 };
+
+test('accepted layouts bind their own PDF snapshot through pending and failed passes', async t => {
+  const h = harness(t);
+  await h.session.start();
+  const proc = h.processes[0];
+  proc.emit('event', { ...layout, versions: { layout_version: 7 }, pdf_fallback: null });
+  const accepted = h.outputs.findLast(output => output.kind === 'layout');
+  assert.equal(accepted.pdfPath, '/synthetic/build/bg/layout-7.pdf',
+    'host-detected missing glyphs must not read the moving main.pdf alias');
+  assert.equal(h.session.layoutVersion, 7);
+  assert.equal(h.session.layoutPdfPath, accepted.pdfPath);
+  assert.equal(h.session.pdfPath, '/synthetic/build/bg/main.pdf', 'outline sidecars retain the main document basename');
+
+  h.session.recompile();
+  assert.equal(h.session.layoutVersion, 7, 'a pending pass cannot change the accepted PDF');
+  assert.equal(h.session.layoutPdfPath, accepted.pdfPath);
+  proc.emit('event', { ...layout, versions: { layout_version: 8 }, compile: { state: 'Failed' },
+    pages_total: 0, pages_changed: [], pdf_fallback: '/synthetic/build/bg/layout-8.pdf' });
+  assert.equal(h.outputs.filter(output => output.kind === 'layout').length, 1);
+  assert.equal(h.session.layoutVersion, 7, 'a failed pass leaves the accepted preview current');
+  assert.equal(h.session.layoutPdfPath, accepted.pdfPath);
+  assert.equal(h.session.model.hasLayout, true);
+
+  proc.emit('event', { ...layout, versions: { layout_version: 9 },
+    convergence: { state: 'Stale', pending_since: 2 }, pdf_fallback: '/synthetic/build/bg/layout-9.pdf' });
+  assert.equal(h.session.layoutVersion, 9, 'a stale but accepted layout still owns its PDF');
+  assert.equal(h.session.layoutPdfPath, '/synthetic/build/bg/layout-9.pdf');
+  assert.equal(h.outputs.findLast(output => output.kind === 'layout').pdfPath, h.session.layoutPdfPath);
+});
+
+test('a new engine session clears the accepted PDF binding with its preview model', async t => {
+  const h = harness(t);
+  await h.session.start();
+  const old = h.processes[0];
+  old.emit('event', { ...layout, versions: { layout_version: 7 } });
+  await h.session.stop();
+  assert.equal(h.session.layoutVersion, 7, 'a stopped preview can still replay its accepted layout');
+  assert.equal(h.session.layoutPdfPath, '/synthetic/build/bg/layout-7.pdf');
+  await h.session.start();
+  assert.equal(h.session.model.hasLayout, false);
+  assert.equal(h.session.layoutVersion, 0);
+  assert.equal(h.session.layoutPdfPath, '');
+  old.emit('event', { ...layout, versions: { layout_version: 8 } });
+  assert.equal(h.session.layoutVersion, 0, 'late events from the stopped process cannot restore an old binding');
+  h.processes[1].emit('event', layout);
+  assert.equal(h.session.layoutVersion, 1);
+  assert.equal(h.session.layoutPdfPath, '/synthetic/build/bg/layout-1.pdf');
+});
 
 test('clean editor buffers normalize mixed line endings and BOM before incremental edits', async t => {
   for (const opening of ['startup', 'main', 'source-jump']) {
