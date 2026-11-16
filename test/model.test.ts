@@ -77,6 +77,28 @@ test('a stale layout preserves captured spacing for retained live rows with matc
   assert.deepEqual(m.overlays.get(5)!.fragments[0].baselines, [200 * U, 230 * U]);
 });
 
+test('stale layouts retain page spacing when edited glyph heights and descenders still fit', () => {
+  const m = new PreviewModel();
+  const layout = (y: number) => ({
+    pages: [page(1, [line(10, y), line(10, y + 30), line(10, y + 60)])], pagesTotal: 1,
+    placements: [{ par_id: 5, fragments: [frag(1, [10, 10, 10], [y, y + 30, y + 60])], lines: 3, kind: 'par' }],
+    keepFromRevision: 2,
+  });
+  m.applyLayout(layout(100));
+  const rows = [line(0, 7), line(5, 19, { h: 8 * U, d: 3 * U }), line(0, 31)];
+  m.applyParagraph(5, dl(rows, 'paragraph'), [frag(1, [10, 15, 10], [100, 130, 160])], 3);
+  m.applyLayout(layout(200));
+  assert.deepEqual(m.overlays.get(5)!.fragments[0].baselines, [200 * U, 230 * U, 260 * U]);
+  assert.deepEqual(m.overlays.get(5)!.fragments[0].xs, [10 * U, 15 * U, 10 * U]);
+});
+
+test('combined row growth cannot overlap even when each change fits on its own', () => {
+  const pages = new Map([[1, page(1, [line(10, 200), line(10, 220)])]]);
+  const placed = [frag(1, [10, 10], [200, 220])];
+  const rows = [line(0, 7, { d: 11 * U }), line(0, 30, { h: 10 * U })];
+  assert.deepEqual(reanchor(placed, rows, pages)[0].baselines, [200 * U, 223 * U]);
+});
+
 test('reanchoring verifies every row across pages and retains current horizontal offsets', () => {
   const pages = new Map([[1, page(1, [line(10, 200), line(10, 240)])], [2, page(2, [line(20, 70)])]]);
   const placed = [frag(1, [10, 10], [200, 240]), frag(2, [20], [70], 3)];
@@ -87,8 +109,8 @@ test('reanchoring verifies every row across pages and retains current horizontal
   for (const change of ['height', 'depth', 'count', 'missing page', 'missing row', 'ambiguous row']) {
     const changed = structuredClone(pages);
     const live = structuredClone(rows);
-    if (change === 'height') live[2].h++;
-    if (change === 'depth') live[2].d++;
+    if (change === 'height') live[1].h = 40 * U;
+    if (change === 'depth') live[0].d = 35 * U;
     if (change === 'count') live.push(line(0, 43));
     if (change === 'missing page') changed.delete(2);
     if (change === 'missing row') changed.get(2)!.dl.lines = [];
@@ -180,4 +202,18 @@ test('reanchoring an empty overlay redraws both its old and new hidden backgroun
   assert.deepEqual([...dirty].sort(), [1, 2]);
   assert.equal(m.hiddenLines(1).size, 0);
   assert.deepEqual([...m.hiddenLines(2)], [0]);
+});
+
+test('an overlapping captured pair cannot trade depth for height across a third row', () => {
+  const pages = new Map([[1, page(1, [line(10, 100), line(10, 120, { d: 30 * U }), line(10, 130)])]]);
+  const placed = [frag(1, [10, 10, 10], [100, 120, 130])];
+  const rows = [line(0, 7), line(0, 19), line(0, 57, { h: 35 * U })];
+  assert.deepEqual(reanchor(placed, rows, pages)[0].baselines, [100 * U, 112 * U, 150 * U]);
+});
+
+test('a distant tall row also limits growth beyond the immediately preceding row', () => {
+  const pages = new Map([[1, page(1, [line(10, 100, { d: 30 * U }), line(10, 120), line(10, 140)])]]);
+  const placed = [frag(1, [10, 10, 10], [100, 120, 140])];
+  const rows = [line(0, 7, { d: 30 * U }), line(0, 50), line(0, 70, { h: 12 * U })];
+  assert.deepEqual(reanchor(placed, rows, pages)[0].baselines, [100 * U, 143 * U, 163 * U]);
 });

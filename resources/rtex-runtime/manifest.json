@@ -1,23 +1,23 @@
 {
   "schemaVersion": 1,
   "platform": "darwin-arm64",
-  "version": "0.0.5+live.22",
+  "version": "0.0.5+live.24",
   "sourceCommit": "e0ad11765ec016846b6e07619081f0528621636b",
   "engine": {
     "relativePath": "../rtex-engine/darwin-arm64/rtex",
-    "sha256": "7bf696d4a9540b9d086e25a37bc1767db95fad00a30771188fc39657bf4c10e0"
+    "sha256": "259cc192279aa15daed2739c0240f9d9f0aafcc950be585b989bfb205870b2b4"
   },
   "texFiles": {
     "latex/rtex-capture.sty": "30df3d447747d47f54c1eaf0bf8a6b07848b61fd7966543acfcd85ab01a19a03",
     "latex/rtex-pic.tex": "7b4a96929e9c1250fea9ccfec035ae7fdcae621dfc9935c6d40fc453ea626f01",
-    "latex/rtex-serve-patches.tex": "c3f60bca492237e5adcc032f3baf5795de7ce92896b683c4971a337d2825d98a",
+    "latex/rtex-serve-patches.tex": "7d50935f31e9563d907156dc972a7a6a693fd030ee08e14fa7a88bcb0928322d",
     "rtex-bg.lua": "2b328846b3f7405573c55b9e59d9e2781ab487f23483f94a7d15a4bbd563b658",
-    "rtex-capture.lua": "29d4ce91371013b48afd1805c0bd7d3ae1d8696bdc7697985f0d3b998e873f02",
+    "rtex-capture.lua": "72d775ece10f8c951713ba6aaa2fa1702eac81b4c89260e119b48d82fd1f4581",
     "rtex-dl-bin.lua": "e8eb306f28404e1e1d3648ab4f68e6a062e5562d2513c2c96454a7daae5bd24a",
     "rtex-dl.lua": "b0ed25b996b1411af51da5be732a1785845aec867f147bab2f047ef7b7f84467",
     "rtex-json.lua": "dabf611703e4242f7f63572cd3f8e164c66cf6c08e340c1c63f3d135097dce24",
     "rtex-math-source.lua": "f2a4fcd826576b51ebd18b702723b90c3d7622c5454001fcc917db94f2f9f16a",
     "rtex-pic.lua": "5b19a36a0dd9b43f8042f4450a05f707e560bbcf1e5cea41aa3d1b63c90102e7",
-    "rtex-serve.lua": "0a1e2c88a6703efffe49b7e8583c10b9a63d412146728965bd6513b55d9d098c"
+    "rtex-serve.lua": "284e6c459fe32ea0ca431137327abb65f4635ac429632b7b5f7aa1e0b8e7dc1f"
   }
 }

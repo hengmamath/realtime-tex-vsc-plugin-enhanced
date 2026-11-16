@@ -647,7 +647,7 @@ export class Session implements vscode.Disposable {
         // per part: another part's clean result must not hide this part's error
         this.setDiagnostics(`live:${ev.par_id}`, ev.diagnostics, false);
         if (ev.pagination_stale || ev.reasons.length) {
-          this.statusValue.lastBackgroundReason = ev.reasons.includes('inserts') ? 'footnote text is placed with the page' : 'the paragraph changed its row geometry';
+          this.statusValue.lastBackgroundReason = ev.reasons.includes('inserts') ? 'floats and notes are placed with the page' : 'the paragraph changed its row geometry';
           this.setPending(true);
         } else if (ev.pass_pending === false && !this.hostPass && ev.versions.source_revision >= this.pendingFromRevision) {
           // nothing more follows (a formula left open was closed live): no full compile runs

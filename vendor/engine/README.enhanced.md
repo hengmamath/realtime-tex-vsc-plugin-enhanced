@@ -9,7 +9,7 @@ upstream Git repository.
 - Upstream: <https://github.com/HenryXiaoYang/realtime-tex>
 - Base tag: `v0.0.5`
 - Base commit: `e0ad11765ec016846b6e07619081f0528621636b`
-- Enhanced engine version: `0.0.5+live.22`
+- Enhanced engine version: `0.0.5+live.24`
 - License: MIT; the upstream copyright notice remains in `LICENSE`.
 - Exact original enhancement patch: `../../resources/rtex-engine/source.patch`.
 - Reviewed source inventory and SHA-256 checksums: `SOURCE.json`.
@@ -153,6 +153,15 @@ Version `0.0.5+live.22` captures HTTP and HTTPS URLs from LuaTeX hyperref
 actions in both shipped pages and live rows. Link rectangles use the existing
 display-list record with a `url:` target. Document destinations keep their
 existing target IDs and geometry.
+
+Version `0.0.5+live.24` preserves captured baselines when ordinary glyph growth
+fits the existing leading without increasing overlap between rows. The engine
+and preview use the same guard for current and retained live text. Raw geometry
+changes still request full correction, and page/neighbour clearance remains
+required. Obsolete full passes are installed only when all retained live rows
+fit together against the candidate layout; incompatible passes leave the last
+safe frame and schedule a current pass. Live and layout publication share one
+commit boundary.
 
 All upstream Rust crates, dependency lockfile, source tests, TeX support,
 development documentation, headers, examples, and non-generated fixtures are

@@ -567,6 +567,7 @@ pub(super) fn deliver_layout(
     rev: Revision,
     provisional: bool,
 ) {
+    let _publication = s.publication.lock();
     let mut diagnostics = parse_log(&cap.log);
     for d in &mut diagnostics {
         // the standby reads the preamble from rtex-preamble.tex (same line numbers)
@@ -644,8 +645,20 @@ pub(super) fn deliver_layout(
             }
         }
         let mut layout = s.layout.lock();
-        let changed = match layout.install(cap, spans.clone(), rev) {
+        let mut candidate = LayoutStore::default();
+        candidate.layout_version = layout.layout_version;
+        candidate.context_revision = layout.context_revision;
+        candidate.page_hashes = layout.page_hashes.clone();
+        let changed = match candidate.install(cap, spans.clone(), rev) {
             Ok(c) => {
+                let current = files.values().flat_map(|fb| fb.spans.iter().map(|sp| sp.id)).collect();
+                if !s.live.lock().can_reanchor(&candidate, &current) {
+                    drop(layout);
+                    drop(files);
+                    catch_up(s, rev);
+                    return;
+                }
+                *layout = candidate;
                 // the PDF hosts render degraded pages from: a copy per layout, since the next
                 // pass (started right after this one, a provisional layout's in particular)
                 // rewrites the pass PDF while the host reads it

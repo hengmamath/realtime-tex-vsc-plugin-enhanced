@@ -105,3 +105,71 @@ This is the second page.
     }
   } finally { await f.close(); }
 });
+
+test('typing ordinary letters and descenders does not collapse stretched proof spacing', {
+  skip: realEngineUnavailable, timeout: 120000,
+}, async (t) => {
+  const f = await realEngineFixture({ source: String.raw`\documentclass[11pt]{amsart}
+\usepackage{cmgraded}
+\setlength{\textheight}{360pt}
+\flushbottom
+\begin{document}
+\begin{proof}
+The opening paragraph stays at its captured location while text below is edited.
+
+\medskip\noindent Step one. We define a sequence using two displayed expressions.
+\begin{align*}
+x&=a+b\\
+y&=c+d
+\end{align*}
+The next expression is independent of the edited text.
+\[ z=\sum_{i=1}^{n} x_i. \]
+Then
+
+Therefore the following lines must retain the page builder's stretched spacing.
+\begin{align*}
+p&=q+r\\
+s&=t+u
+\end{align*}
+The final paragraph on this page remains visible.
+\pagebreak
+The proof continues on another page, with unchanged content.
+\[ a^2+b^2=c^2. \]
+This completes the synthetic proof.
+\end{proof}
+\end{document}
+` });
+  const model = new PreviewModel();
+  let applied = 0;
+  const applyLayouts = () => {
+    for (const e of f.events.slice(applied)) if (e.event === 'LayoutUpdate') {
+      model.applyLayout({ pages: e.pages_changed, pagesTotal: e.pages_total,
+        placements: e.placements, keepFromRevision: null });
+    }
+    applied = f.events.length;
+  };
+  try {
+    await f.start();
+    applyLayouts();
+    for (const [from, to] of [['Then', 'Then we have'], ['Then we have', 'Then we have glyphs']]) {
+      const at = f.source.indexOf(from);
+      const update = await f.editLive(at, at + from.length, to, 'ordinary proof typing');
+      const placed = model.placements.get(update.par_id)!;
+      const captured = placed.flatMap(fragment => fragment.baselines.map((y, i) =>
+        model.pages.get(fragment.page)!.dl.lines.find(row => row.x === fragment.xs[i] && row.y === y)!));
+      assert.ok(update.dl.lines.some((row, i) => row.h !== captured[i].h || row.d !== captured[i].d),
+        'ordinary glyphs must actually change the row ink height or depth');
+      assert.ok(placed.some(fragment => fragment.baselines.some((y, i) => i > 0 &&
+        y - fragment.baselines[i - 1] !== update.dl.lines[fragment.first_line - 1 + i].y -
+          update.dl.lines[fragment.first_line - 2 + i].y)), 'fixture must stretch page spacing');
+      assert.deepEqual(update.fragments.map(fragment => fragment.baselines), placed.map(fragment => fragment.baselines),
+        'a new letter must not collapse spacing in the rest of the proof');
+      assert.equal(update.pagination_stale, true);
+      assert.equal(update.pass_pending, true);
+      const full = await f.layout(update.versions.source_revision);
+      assert.equal(full.compile.state, 'Ok');
+      applyLayouts();
+      t.diagnostic(`ordinary proof edit: ${(update.timing.total_us / 1000).toFixed(1)} ms; retained page spacing`);
+    }
+  } finally { await f.close(); }
+});

@@ -6,7 +6,7 @@
     "commit": "e0ad11765ec016846b6e07619081f0528621636b",
     "license": "MIT"
   },
-  "enhancedVersion": "0.0.5+live.22",
+  "enhancedVersion": "0.0.5+live.24",
   "patch": {
     "path": "resources/rtex-engine/source.patch",
     "sha256": "ec4a5271e240acdcc7a2dbbb0e619d230fcefa3c5fd33175d692f6b9a4203059"
@@ -25,11 +25,11 @@
       "upstreamGitBlob": "291e49112717cb5040cd62e5b125f6030fc24791"
     },
     "Cargo.lock": {
-      "sha256": "b4b9f4862bb0d7f3c16efe369176a9618cf8a5c4c39e0ada49548e9606a8f9ca",
+      "sha256": "e4466bd0176e307e8346e000cd514795513adf44939a4ea010dab578276fbeb4",
       "upstreamGitBlob": "3770843fb848ef764fdee45dff53d7d9f13b3576"
     },
     "Cargo.toml": {
-      "sha256": "35f8d8e7186d7bed6731fe5d4edfe2c3dc13751735092d2adacd920f371578bb",
+      "sha256": "0d1692973953ec2f28a90623dcd5d1a05e5ba4f0d27b5ebdfdd3f3604b32dfd2",
       "upstreamGitBlob": "13063d5eccc5d9fcecd43cc7e1d5de6646d47f92"
     },
     "LICENSE": {
@@ -169,7 +169,7 @@
       "upstreamGitBlob": "14efa040a07746a7e2c0539a38cc8678c4899b29"
     },
     "crates/rtex-core/src/layout.rs": {
-      "sha256": "d7b8f62eff0fbd35421b4a089bf4413fafe64df73a35a52efd23accf408ad01f",
+      "sha256": "fbcd43238d878083bceb6e271d1cc28f80c0983d3bcfaacccec834c5f0125fda",
       "upstreamGitBlob": "838f5071ce4e8c89a41d71f3546133adbfbb7b9b"
     },
     "crates/rtex-core/src/lib.rs": {
@@ -193,19 +193,19 @@
       "upstreamGitBlob": null
     },
     "crates/rtex-core/src/session/engine_loop.rs": {
-      "sha256": "1da4e91e023d49288b1b1e205d7672e9da6fdb9a95c5ed9b4edaa72c7e31d6f9",
+      "sha256": "ddf5b3d463ecd3dc7da134a311690d73200eda8fb2deb233fab40269ec91510f",
       "upstreamGitBlob": "6c17168b3ad67aaaa72dc59b231e4bd6c645d09a"
     },
     "crates/rtex-core/src/session/live.rs": {
-      "sha256": "be99e8b5ef111b04da71a3f0c353b31f532670b6fa3a567777c277cd8e6e3701",
+      "sha256": "5a2f435d734c062e66675e52af208cb5c91febd52c647912338d11a2b539fa30",
       "upstreamGitBlob": "1e0dc904a9919e0ce5d7981f810215d07619f63c"
     },
     "crates/rtex-core/src/session/mod.rs": {
-      "sha256": "fc6230be34f1c763024d14842d6ca77739a3b5db56e80ceb2720ab0b5f080862",
+      "sha256": "3126126f9c1e7d1f702df7bd33029a1adf642705d782a8eb85c3da88e5dd8f8c",
       "upstreamGitBlob": "412280086192274882926eae2249a21127def904"
     },
     "crates/rtex-core/src/session/passes.rs": {
-      "sha256": "139df2dd5a5bc15d1032286b1c01ee9b33f8f958be239446a0fd8a0b475ae6b5",
+      "sha256": "495039b2e833bb6be51254c6650e64e22d186710218b1b17d503bd737ab29058",
       "upstreamGitBlob": "b87338579a5eed97c68741b8a182291ef9b78a83"
     },
     "crates/rtex-core/src/session/route.rs": {
@@ -681,7 +681,7 @@
       "upstreamGitBlob": "bebdad890030eee88fef8f34c9a2a9dd73a2c4da"
     },
     "tex/latex/rtex-serve-patches.tex": {
-      "sha256": "c3f60bca492237e5adcc032f3baf5795de7ce92896b683c4971a337d2825d98a",
+      "sha256": "7d50935f31e9563d907156dc972a7a6a693fd030ee08e14fa7a88bcb0928322d",
       "upstreamGitBlob": "fc54426c3bebaf3388b2d72c03b6787cef119ea2"
     },
     "tex/rtex-bg.lua": {
@@ -689,7 +689,7 @@
       "upstreamGitBlob": "08a3af8469745b55450439fbd45478aa05d6840a"
     },
     "tex/rtex-capture.lua": {
-      "sha256": "29d4ce91371013b48afd1805c0bd7d3ae1d8696bdc7697985f0d3b998e873f02",
+      "sha256": "72d775ece10f8c951713ba6aaa2fa1702eac81b4c89260e119b48d82fd1f4581",
       "upstreamGitBlob": "59546cf155d20a960c3f23a121d87eafd6a88a22"
     },
     "tex/rtex-dl-bin.lua": {
@@ -709,7 +709,7 @@
       "upstreamGitBlob": "6cf67294f7768efead3a02bd3d12e360f748c078"
     },
     "tex/rtex-serve.lua": {
-      "sha256": "0a1e2c88a6703efffe49b7e8583c10b9a63d412146728965bd6513b55d9d098c",
+      "sha256": "284e6c459fe32ea0ca431137327abb65f4635ac429632b7b5f7aa1e0b8e7dc1f",
       "upstreamGitBlob": "dd82121262602da123f2edcc5686ffd9145b629a"
     },
     "tex/tests/run.lua": {

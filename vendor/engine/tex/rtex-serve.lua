@@ -465,7 +465,7 @@ function S.begin_compile(req_id, ctx_id, source, pics)
     return
   end
   S.errors = {}
-  S.margin_notes = 0
+  S.page_inserts = 0
   local ftoks = ctx.nfss_tokens
   local font_changed = ftoks ~= last_nfss
   if font_changed then last_nfss = ftoks else ftoks = "" end
@@ -503,10 +503,9 @@ function S.image(index, file, page, pages)
   S.images_used = true
 end
 
--- \marginpar in a unit (hook in rtex-serve-patches.tex): LaTeX refuses it inside the unit box,
--- so the note never becomes an insert there; it is counted as one, like footnote text, so the
--- result says that the page builder places material of this unit.
-function S.margin_note() S.margin_notes = (S.margin_notes or 0) + 1 end
+-- Page-level material kept outside the live box (margin notes and nested floats)
+-- requests a full correction while the surrounding body remains live.
+function S.page_insert() S.page_inserts = (S.page_inserts or 0) + 1 end
 
 function S.mark()
   local cur = S.current
@@ -606,7 +605,7 @@ finish_body = function(cur)
   if box then
     -- traversal and serialization fused: records are written while walking the nodes
     local inserts
-    bytes, nlines, nglyphs, bw, bh, bd, flags, inserts, anchors = dl.paragraph_binary(box, cur.ctx.color, S.margin_notes)
+    bytes, nlines, nglyphs, bw, bh, bd, flags, inserts, anchors = dl.paragraph_binary(box, cur.ctx.color, S.page_inserts)
   end
   local t2 = gettime()
   if trace_file then trace(format("finish: traversal done, %d bytes", #bytes)) end

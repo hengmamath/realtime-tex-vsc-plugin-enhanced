@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.16
+
+- Keep stretched proof spacing stable while typing ordinary glyphs with different ink heights or descenders. Preserve current baselines when the changed rows fit without adding overlap, including after stale layouts; retain full-layout correction and clearance checks.
+- Keep the last safe preview when an obsolete full compile would collide with newer live text. Validate all retained overlays together and serialize final live/layout publication.
+- Bundle enhanced engine `0.0.5+live.24` with its complete matching Lua/TeX support.
+
+## 0.1.15
+
+- Keep proof and theorem text live around nested figures and tables. Retain page-placed float pixels during live edits and refresh captions, numbering and figure contents with the full compile.
+- Bundle enhanced engine `0.0.5+live.23` with its complete matching Lua/TeX support.
+
 ## 0.1.14
 
 - Open HTTP and HTTPS links from `\href` and `\url` in the default browser. Retarget links as edits appear in the live preview and retain document reference jumps and reading history.

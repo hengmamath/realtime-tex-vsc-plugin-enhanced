@@ -1080,6 +1080,7 @@ pub(super) fn handle_result(
     t0: Instant,
     wanted_gen: u64,
 ) {
+    let _publication = s.publication.lock();
     record_live_cost(s, &req, t0.elapsed(),
         cr.internal.is_none() && cr.leaks.is_empty() && cr.status != "error" && cr.dl.is_some(),
         wanted_gen);
@@ -1532,6 +1533,7 @@ mod tests {
             preamble_revision: AtomicU64::new(1),
             bg_change: Mutex::new(HashMap::new()),
             semantic_change: Mutex::new(None),
+            publication: Mutex::new(()),
             layout: Mutex::new(LayoutStore::default()),
             engine_generation: AtomicU64::new(0),
             events: tx,
@@ -1608,6 +1610,103 @@ mod tests {
             session.remove_document("audit-definitions.tex");
             assert!(!session.shared.policy.lock().theorem_envs.contains("auditlemma"));
         }
+    }
+
+    #[test]
+    fn live_and_background_results_wait_for_the_same_publication_boundary() {
+        for fast in [true, false] {
+            let (s, events, id) = fixture();
+            let gate = s.publication.lock();
+            std::thread::scope(|scope| {
+                let (started_tx, started) = std::sync::mpsc::channel();
+                let (done_tx, done) = std::sync::mpsc::channel();
+                let s = &s;
+                scope.spawn(move || {
+                    started_tx.send(()).unwrap();
+                    if fast {
+                        let result = serde_json::from_value(serde_json::json!({
+                            "req": 1, "status": "error", "internal": "synthetic publication test"
+                        })).unwrap();
+                        handle_result(&s, request(&s, id), result, Default::default(), Instant::now(), 0);
+                    } else {
+                        let cap = crate::capture::CaptureResult {
+                            out_dir: PathBuf::new(), jobname: "main".into(), json: Default::default(),
+                            pdf: PathBuf::new(), log: PathBuf::new(), wall: Duration::ZERO, exit_ok: false,
+                        };
+                        deliver_layout(&s, Instant::now(), &cap, 1, true, &mut vec![], 1, false);
+                    }
+                    done_tx.send(()).unwrap();
+                });
+                started.recv().unwrap();
+                assert!(done.recv_timeout(Duration::from_millis(100)).is_err(), "{fast}: publication escaped the boundary");
+                assert!(events.try_iter().next().is_none());
+                drop(gate);
+                done.recv_timeout(Duration::from_secs(2)).unwrap();
+            });
+            assert!(events.try_iter().next().is_some(), "{fast}: publication must resume after the boundary");
+        }
+    }
+
+    #[test]
+    fn unsafe_stale_layout_keeps_live_ink_and_the_last_published_layout() {
+        use crate::capture::{CaptureJson, CaptureResult, CapturedUnit, Placement};
+        use rtex_dl::Line;
+        const PT: i64 = 65536;
+        let (mut s, rx, id) = fixture();
+        let temp = std::env::temp_dir().join(format!("rtex-stale-spacing-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        s.cfg.build_dir = temp.as_path().join("build");
+        std::fs::create_dir_all(s.cfg.build_dir.join("bg")).unwrap();
+        let (_, mut spans, _) = snapshot(&s);
+        let source_line = spans.iter().find(|span| span.id == id).unwrap().first_line;
+        let mut cap = CaptureResult {
+            out_dir: temp.as_path().to_path_buf(), jobname: "main".into(),
+            json: CaptureJson { pages: 1, units: vec![CapturedUnit {
+                uid: 1, kind: "env".into(), name: Some("proof".into()), file: Some("main.tex".into()),
+                begin_line: source_line, rows: 2, ..Default::default()
+            }], ..Default::default() },
+            pdf: temp.as_path().join("main.pdf"), log: temp.as_path().join("main.log"),
+            wall: Duration::ZERO, exit_ok: true,
+        };
+        std::fs::write(&cap.pdf, b"synthetic PDF").unwrap();
+        let write_page = |cap: &mut CaptureResult, y: i64, neighbour: i64| {
+            let rows: Vec<_> = [y, y + 30].into_iter().enumerate().map(|(i, y)| Line {
+                unit: 1, row: i as i64 + 1, x: 10 * PT, y: y * PT,
+                w: 80 * PT, h: 7 * PT, d: 2 * PT, ..Default::default()
+            }).collect();
+            cap.json.units[0].placements = rows.iter().map(|row| Placement {
+                page: 1, row: row.row, x: row.x, y: row.y, w: row.w, h: row.h, d: row.d,
+                ..Default::default()
+            }).collect();
+            let mut page = DisplayList { page_width: Some(600 * PT), page_height: Some(800 * PT), lines: rows, ..Default::default() };
+            page.lines.push(Line { unit: 0, x: 10 * PT, y: neighbour * PT, w: 80 * PT, h: 7 * PT, d: 2 * PT, ..Default::default() });
+            std::fs::write(temp.as_path().join("main.rtex-page1.json"), serde_json::to_vec(&page).unwrap()).unwrap();
+        };
+        write_page(&mut cap, 100, 150);
+        s.layout.lock().install(&cap, spans.clone(), 1).unwrap();
+        let dl = DisplayList { lines: vec![
+            Line { x: 0, y: 7 * PT, w: 80 * PT, h: 7 * PT, d: 2 * PT, ..Default::default() },
+            Line { x: 0, y: 19 * PT, w: 80 * PT, h: 7 * PT, d: 10 * PT, ..Default::default() },
+        ], ..Default::default() };
+        let frags = s.layout.lock().fragments(id, &dl.lines).unwrap().0;
+        s.live.lock().unit(id).painted = PaintedRows::new(1, 2, &dl, &frags);
+        s.source_revision.store(2, Ordering::SeqCst);
+        s.pass_wish.lock().edited(Instant::now(), true);
+        write_page(&mut cap, 200, 241);
+        deliver_layout(&s, Instant::now(), &cap, 1, true, &mut spans, 1, false);
+        assert_eq!(s.layout.lock().layout_version, 1, "an unsafe obsolete layout must not replace the safe one");
+        assert!(rx.try_iter().all(|event| !matches!(event, Event::LayoutUpdate { .. })));
+        assert_eq!(s.live.lock().get(id).unwrap().painted.as_ref().unwrap().layout_version, 1);
+        assert!(!s.cfg.build_dir.join("bg/layout-2.pdf").exists());
+        assert!(s.pass_pending(), "a rejected stale layout must schedule the current source");
+        write_page(&mut cap, 200, 260);
+        deliver_layout(&s, Instant::now(), &cap, 1, true, &mut spans, 1, false);
+        assert_eq!(s.layout.lock().layout_version, 2, "safe stale results still publish");
+        assert!(rx.try_iter().any(|event| matches!(event, Event::LayoutUpdate { .. })));
+        deliver_layout(&s, Instant::now(), &cap, 1, true, &mut spans, 2, false);
+        assert_eq!(s.layout.lock().layout_version, 3, "the up-to-date full compile remains authoritative");
+        assert!(s.live.lock().get(id).is_none_or(|unit| unit.painted.is_none()));
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

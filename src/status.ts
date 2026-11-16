@@ -57,7 +57,7 @@ export function explainReasons(reasons: readonly string[]): string {
     [/preamble/i, 'the preamble changed (the engine reloads it)'],
     [/boundar/i, 'paragraphs were split or merged'],
     [/ParagraphBreak/, 'this source block contains paragraph breaks that cannot be updated together live'],
-    [/inserts/i, 'footnote text is placed with the page'],
+    [/inserts/i, 'floats and notes are placed with the page'],
     [/NoPlacement/i, 'this part has no position from the last full compile yet'],
     [/no ?context|context no longer/i, 'this part has no reusable typesetting context yet'],
     [/budget|slow|over/i, 'this paragraph takes too long to typeset live'],

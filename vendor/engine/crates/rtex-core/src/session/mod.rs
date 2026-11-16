@@ -368,6 +368,8 @@ struct Shared {
     bg_change: Mutex<HashMap<String, Vec<(Revision, i64)>>>, // (revision, first line of the changed span)
     /// Latest known outgoing semantic change and its first still-valid input context.
     semantic_change: Mutex<Option<SemanticChange>>,
+    // Serialize final frame checks and publication; acquire before files/layout/live.
+    publication: Mutex<()>,
     layout: Mutex<LayoutStore>,
     engine_generation: AtomicU64,
     events: Sender<Event>,
@@ -591,6 +593,7 @@ impl Session {
             preamble_revision: AtomicU64::new(1),
             bg_change: Mutex::new(HashMap::new()),
             semantic_change: Mutex::new(None),
+            publication: Mutex::new(()),
             layout: Mutex::new(LayoutStore::default()),
             engine_generation: AtomicU64::new(0),
             events: tx,

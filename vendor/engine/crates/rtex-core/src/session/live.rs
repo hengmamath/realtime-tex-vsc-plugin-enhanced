@@ -104,12 +104,14 @@ pub(super) struct PaintedRows {
     pub revision: Revision,
     pub ink: Vec<RowBox>,
     geometry: DisplayList,
+    fragments: Vec<Fragment>,
 }
 
 impl PaintedRows {
     pub fn new(version: u64, revision: Revision, dl: &DisplayList, fragments: &[Fragment]) -> Option<Self> {
         Some(Self {
             layout_version: version, revision, ink: LayoutStore::placed_rows(dl, fragments)?,
+            fragments: fragments.to_vec(),
             // Reanchoring needs row geometry, never another copy of glyphs or resources.
             geometry: DisplayList { lines: dl.lines.iter().map(|row| rtex_dl::Line {
                 x: row.x, y: row.y, w: row.w, h: row.h, d: row.d, ..Default::default()
@@ -121,6 +123,7 @@ impl PaintedRows {
         if let Some((fragments, _)) = layout.fragments(id, &self.geometry.lines) {
             let Some(ink) = LayoutStore::placed_rows(&self.geometry, &fragments) else { return; };
             self.ink = ink;
+            self.fragments = fragments;
         }
         // With no new placement the preview keeps its previous fragments too.
         self.layout_version = layout.layout_version;
@@ -238,6 +241,28 @@ impl LiveUnits {
         self.get(id).is_some_and(|u| u.derived.is_some())
     }
 
+    /// Validate every retained overlay together before a stale layout replaces its background.
+    pub fn can_reanchor(&self, layout: &LayoutStore, current: &HashSet<ParaId>) -> bool {
+        let mut retained = Vec::new();
+        for (&id, unit) in &self.0 {
+            let Some(painted) = unit.painted.as_ref()
+                .filter(|p| current.contains(&id) && p.revision > layout.snapshot_revision) else { continue; };
+            let fragments = layout.fragments(id, &painted.geometry.lines)
+                .map(|(fragments, _)| fragments).unwrap_or_else(|| painted.fragments.clone());
+            let Some(ink) = LayoutStore::placed_rows(&painted.geometry, &fragments) else { return false; };
+            retained.push((id, painted, fragments, ink));
+        }
+        let ids: HashSet<_> = retained.iter().map(|(id, _, _, _)| *id).collect();
+        let ignored = layout.units.iter().filter(|unit| unit.span.is_some_and(|id|
+            !current.contains(&id) || (ids.contains(&id) && !unit.captured.placements.is_empty())))
+            .flat_map(|unit| unit.uids.iter().copied()).collect();
+        retained.iter().all(|(id, painted, fragments, _)| {
+            let other = retained.iter().filter(|(other, _, _, _)| other != id)
+                .flat_map(|(_, _, _, ink)| ink.iter().copied()).collect::<Vec<_>>();
+            layout.live_rows_fit(*id, &painted.geometry, fragments, &ignored, &other)
+        })
+    }
+
     /// A layout was installed: the pass's placements and contexts supersede what
     /// the live path guessed, and facts tagged with an older layout no longer apply, except
     /// the verified verdicts of `broken` units (the layout typeset them with an error or an
@@ -325,6 +350,45 @@ impl LiveUnits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_rows_are_checked_together_and_unplaced_rows_keep_their_clearance() {
+        use rtex_dl::Line;
+        const PT: i64 = 65536;
+        let mut layout = LayoutStore::default();
+        layout.snapshot_revision = 1;
+        for (i, y) in [100, 130].into_iter().enumerate() {
+            let id = ParaId(i as u64 + 1);
+            let row = Line { unit: id.0 as i64, row: 1, x: 10 * PT, y: y * PT,
+                w: 80 * PT, h: 7 * PT, d: 2 * PT, ..Default::default() };
+            layout.by_span.insert(id, i);
+            layout.units.push(EngineUnit { uid: row.unit, span: Some(id), uids: vec![row.unit],
+                captured: crate::capture::CapturedUnit { placements: vec![crate::capture::Placement {
+                    page: 1, row: 1, x: row.x, y: row.y, w: row.w, h: row.h, d: row.d, ..Default::default()
+                }], ..Default::default() }, first_para: None, flags: Default::default(), members: vec![] });
+            layout.pages.entry(1).or_insert_with(|| DisplayList {
+                page_width: Some(600 * PT), page_height: Some(800 * PT), ..Default::default()
+            }).lines.push(row);
+        }
+        let current = HashSet::from([ParaId(1), ParaId(2), ParaId(3)]);
+        let mut live = LiveUnits::default();
+        for (id, h, d) in [(ParaId(1), 7, 20), (ParaId(2), 20, 2)] {
+            let dl = DisplayList { lines: vec![Line { x: 0, y: 0, w: 80 * PT,
+                h: h * PT, d: d * PT, ..Default::default() }], ..Default::default() };
+            let placed = LayoutStore::fragments_at(1, 10 * PT, id.0 as i64 * 80 * PT, &[(0, 0)]);
+            live.unit(id).painted = PaintedRows::new(1, 2, &dl, &placed);
+        }
+        assert!(!live.can_reanchor(&layout, &current), "two individually fitting overlays cannot overlap each other");
+        live.unit(ParaId(2)).painted = None;
+        assert!(live.can_reanchor(&layout, &current), "the first overlay alone fits against the captured second row");
+        live.unit(ParaId(1)).painted = None;
+        let dl = DisplayList { lines: vec![Line { w: 80 * PT, h: 7 * PT, d: 2 * PT, ..Default::default() }], ..Default::default() };
+        for (y, fits) in [(100, false), (400, true)] {
+            live.unit(ParaId(3)).painted = PaintedRows::new(1, 2, &dl,
+                &LayoutStore::fragments_at(1, 10 * PT, y * PT, &[(0, 0)]));
+            assert_eq!(live.can_reanchor(&layout, &current), fits, "unplaced overlay at {y}");
+        }
+    }
 
     #[test]
     fn a_stale_layout_cannot_forget_unconfirmed_painted_ink() {

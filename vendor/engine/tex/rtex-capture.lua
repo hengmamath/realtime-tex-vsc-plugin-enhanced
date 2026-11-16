@@ -363,13 +363,20 @@ end
 
 -- env/<block>/begin and /after hooks (inside and after the environment group).
 local DEBUG_ENV = os.getenv("RTEX_DEBUG_ENV")
+local FLOAT_ENVS = { figure = true, table = true, ["figure*"] = true, ["table*"] = true }
+C.float_parents = {}
 function C.envbegin(name)
   if TRACK_SOURCE then note_tag() end
   local cur = C.cur
   if DEBUG_ENV then texio.write_nl("RTEXENV begin " .. name .. " line " .. tex.inputlineno .. " depth " .. C.env_depth .. " nest " .. tex.nest.ptr .. " cur " .. tostring(cur and cur.uid)) end
   note_runin(cur)
   if cur and cur.kind == "heading" and tex.nest.ptr == 0 then unit_close(); cur = nil end
-  if not cur and tex.nest.ptr == 0 then
+  if cur and FLOAT_ENVS[name] then
+    -- A nested float belongs to the page while its surrounding text is replayed live.
+    C.float_parents[C.env_depth + 1] = cur
+    C.cur = nil
+    tex.setattribute("global", C.attr_unit, UNSET)
+  elseif not cur and tex.nest.ptr == 0 then
     unit_open("env", name, true)
   end
   C.env_depth = C.env_depth + 1
@@ -386,6 +393,12 @@ function C.floatbox()
 end
 function C.envafter(name)
   if DEBUG_ENV then texio.write_nl("RTEXENV after " .. name .. " line " .. tex.inputlineno .. " depth " .. C.env_depth .. " nest " .. tex.nest.ptr .. " cur " .. tostring(C.cur and C.cur.uid)) end
+  local parent = C.float_parents[C.env_depth]
+  if parent then
+    C.float_parents[C.env_depth] = nil
+    C.cur = parent
+    tex.setattribute("global", C.attr_unit, parent.uid)
+  end
   C.env_depth = C.env_depth - 1
   if C.env_depth < 0 then C.env_depth = 0 end
   local cur = C.cur
@@ -413,6 +426,7 @@ end
 
 -- cmd/<heading>/before hook.
 function C.heading(name)
+  if next(C.float_parents) then return end
   if TRACK_SOURCE then note_tag() end
   local cur = C.cur
   -- a heading an environment produces (thebibliography's \section*{\refname}) is part of

@@ -856,8 +856,8 @@ impl LayoutStore {
         }]
     }
 
-    /// Page positions for live rows. Matching row boxes retain the page's stretched spacing;
-    /// changed boxes keep their local geometry, anchored at the page's first placed row.
+    /// Page positions for live rows. Retain stretched spacing while row growth adds no overlap;
+    /// boxes that no longer fit keep local geometry, anchored at the page's first placed row.
     /// Rows beyond the cached placements continue on the
     /// last page (`approximate`). Returns None when the unit has no placement; the bool says
     /// whether the pagination is stale (row count differs from the layout).
@@ -869,10 +869,25 @@ impl LayoutStore {
         }
         let mut stale = rows.len() != placements.len();
         // Match the host's reanchor guard so clearance checks reserve exactly the drawn ink.
-        let keep_baselines = !stale && placements.iter().zip(rows).all(|(p, row)| {
-            let Some(page) = self.pages.get(&p.page) else { return false; };
-            let mut captured = page.lines.iter().filter(|old| old.x == p.x && old.y == p.y);
-            matches!((captured.next(), captured.next()), (Some(old), None) if old.h == row.h && old.d == row.d)
+        let captured: Option<Vec<_>> = placements.iter().map(|p| {
+            let page = self.pages.get(&p.page)?;
+            let mut matched = page.lines.iter().filter(|old| old.x == p.x && old.y == p.y);
+            match (matched.next(), matched.next()) {
+                (Some(old), None) => RowBox::from_row(p.page, p.x, p.y, old),
+                _ => None,
+            }
+        }).collect();
+        let live: Option<Vec<_>> = placements.iter().zip(rows)
+            .map(|(p, row)| RowBox::from_row(p.page, p.x, p.y, row)).collect();
+        let keep_baselines = !stale && captured.zip(live).is_some_and(|(old, live)| {
+            live.iter().enumerate().all(|(i, a)| live.iter().enumerate().skip(i + 1).all(|(j, b)| {
+                if a.page != b.page { return true; }
+                let top = a.top.max(b.top);
+                let bottom = a.bottom.min(b.bottom);
+                // Check non-adjacent rows too: tall boxes can span several captured baselines.
+                top >= bottom || (top >= old[i].top.max(old[j].top)
+                    && bottom <= old[i].bottom.min(old[j].bottom))
+            }))
         });
         let mut frags = Vec::new();
         let mut i = 0usize; // placement index == fast row index while both exist
@@ -1130,6 +1145,29 @@ mod placement_tests {
     }
 
     #[test]
+    fn live_baselines_keep_spacing_when_glyph_growth_fits_between_rows() {
+        let (store, mut fast) = geometry_fixture();
+        fast.lines[1].y = 112;
+        fast.lines[2].y = 124;
+        fast.lines[1].h += 1;
+        fast.lines[1].d += 2;
+        let (fragments, _) = store.fragments(ParaId(7), &fast.lines).unwrap();
+        assert_eq!(fragments[0].baselines, vec![100, 120, 140]);
+        assert!(store.geometry_changed(ParaId(7), &fast), "changed ink still needs full correction");
+    }
+
+    #[test]
+    fn combined_row_growth_cannot_overlap_captured_baselines() {
+        let (store, mut fast) = geometry_fixture();
+        fast.lines[0].d = 11;
+        fast.lines[1].h = 10;
+        fast.lines[1].y = 123;
+        fast.lines[2].y = 145;
+        let (fragments, _) = store.fragments(ParaId(7), &fast.lines).unwrap();
+        assert_eq!(fragments[0].baselines, vec![100, 123, 145]);
+    }
+
+    #[test]
     fn live_baselines_require_complete_unambiguous_matching_boxes_across_pages() {
         for change in ["none", "height", "depth", "count", "missing page", "missing row", "ambiguous row"] {
             let (mut store, mut fast) = geometry_fixture();
@@ -1140,8 +1178,8 @@ mod placement_tests {
             fast.lines[1].x = 5;
             fast.lines[2].y = 124;
             match change {
-                "height" => fast.lines[2].h += 1,
-                "depth" => fast.lines[2].d += 1,
+                "height" => fast.lines[1].h = 20,
+                "depth" => fast.lines[0].d = 15,
                 "count" => fast.lines.push(Line { y: 136, ..fast.lines[2].clone() }),
                 "missing page" => { store.pages.remove(&2); },
                 "missing row" => store.pages.get_mut(&2).unwrap().lines.clear(),
@@ -1153,6 +1191,21 @@ mod placement_tests {
             assert_eq!(fragments[0].xs, vec![0, 5], "current horizontal offsets survive");
             assert_eq!(fragments[1].baselines[0], 140);
         }
+    }
+
+    #[test]
+    fn overlapping_rows_cannot_trade_depth_for_height_across_a_third_row() {
+        let (mut store, mut fast) = geometry_fixture();
+        store.pages.get_mut(&1).unwrap().lines[1].d = 30;
+        store.units[0].captured.placements[1].d = 30;
+        store.pages.get_mut(&1).unwrap().lines[2].y = 130;
+        store.units[0].captured.placements[2].y = 130;
+        fast.lines[1].d = 2;
+        fast.lines[1].y = 112;
+        fast.lines[2].h = 35;
+        fast.lines[2].y = 150;
+        let (fragments, _) = store.fragments(ParaId(7), &fast.lines).unwrap();
+        assert_eq!(fragments[0].baselines, vec![100, 112, 150]);
     }
 
     #[test]

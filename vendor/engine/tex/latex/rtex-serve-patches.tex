@@ -196,7 +196,23 @@
 %
 % 6. Margin notes. LaTeX refuses \marginpar inside the unit box ("Not in outer par mode"), so
 %    the note never becomes an insert there; the server counts it as one (rtex-serve.lua,
-%    margin_note), which makes the result say that the page builder places part of the unit.
-\AddToHook{cmd/marginpar/before}{\directlua{rtex_serve.margin_note()}}
+%    page_insert), which makes the result say that the page builder places part of the unit.
+\AddToHook{cmd/marginpar/before}{\directlua{rtex_serve.page_insert()}}
 %
+% Nested floats retain their captured page pixels. Replay their contents in a discarded
+% box so captions and counters still run, and request a full correction for their ink.
+\def\@xfloat#1[#2]{%
+  \@bsphack
+  \def\@captype{#1}%
+  \directlua{rtex_serve.page_insert()}%
+  \setbox\@tempboxa\vbox\bgroup\color@begingroup
+    \normalcolor
+    \hsize\columnwidth
+    \@parboxrestore
+    \@floatboxreset}
+\def\rtex@endfloat{\par\vskip\z@skip\color@endgroup\egroup\@esphack}
+\let\endfigure\rtex@endfloat
+\let\endtable\rtex@endfloat
+\expandafter\let\csname endfigure*\endcsname\rtex@endfloat
+\expandafter\let\csname endtable*\endcsname\rtex@endfloat
 \makeatother
