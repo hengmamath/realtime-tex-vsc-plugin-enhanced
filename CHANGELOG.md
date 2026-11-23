@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.19
+
+- Match native DeviceCMYK preview colors to the bundled PDF.js renderer, including named colors and colored citations, without changing live rendering or PDF export.
+
+## 0.1.18
+
+- Keep live editing after display math followed by a subsection without a blank line.
+- Replay pending run-in headings and following theorem/proof blocks together with verified layout fidelity.
+- Preserve existing layout-fidelity and placement-clearance checks.
+
 ## 0.1.17
 
 - Bind PDF fallback and restored previews to the immutable PDF snapshot of the accepted layout, retaining it through pending and failed compiles.

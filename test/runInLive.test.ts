@@ -62,6 +62,50 @@ async function appendMarker(f: Fixture, marker: string) {
   return f.editLive(at + marker.length, at + marker.length, 'X', marker);
 }
 
+for (const [description, body, markers] of [
+  ['heading after display math', String.raw`MATHCONTROL introduces the formula.
+\begin{align}
+x&=x\\ y&=y
+\end{align}
+\subsection{NEXTTITLE}
+NEXTBODY continues with $a+b=c$.
+\begin{equation}
+u=u
+\end{equation}
+`, ['MATHCONTROL', 'NEXTBODY']],
+  ['run-in heading before a theorem', String.raw`\subsection{BLOCKTITLE}
+
+\begin{theorem}
+BLOCKCONTROL states that $p+q=r$.
+\end{theorem}
+`, ['BLOCKCONTROL']],
+] as const) {
+  test(`capture boundary keeps ${description} live with full-layout fidelity`, {
+    skip: realEngineUnavailable, timeout: 120000,
+  }, async () => {
+    const f = await realEngineFixture({ source: String.raw`\documentclass{amsart}
+\usepackage[T1]{fontenc}
+\makeatletter
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}
+  {.5\baselineskip}{-.5em}{\normalfont\bfseries}}
+\makeatother
+\newtheorem{theorem}{Theorem}
+\begin{document}
+CONTROL begins the document.
+
+` + body + '\n\nAFTERCONTROL remains separate.\n\\end{document}\n' });
+    try {
+      await f.start();
+      for (const marker of markers) {
+        const update = await appendMarker(f, marker);
+        assert.equal(update.pagination_stale, false, 'same-geometry typing must not request a full correction');
+        assert.equal(update.pass_pending, false, 'text-only typing must not leave a full compile pending');
+        await assertLive(f, update, [marker + 'X']);
+      }
+    } finally { await f.close(); }
+  });
+}
+
 for (const marker of ['PROOFCONTROL', 'PROOFTAIL', 'THEOREMCONTROL']) {
   test(`${marker} remains live after a consumed run-in heading with exact full-layout fidelity`, {
     skip: realEngineUnavailable, timeout: 120000,

@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { prepareTestRuntime } from './runtimeFixture';
+import { realEngineFixture, realEngineUnavailable } from './realEngineFixture';
 import type { DisplayList, Item } from '../src/protocol';
 import { FontStore, IDENTITY, ImageStore, Painter, pdfColor } from '../webview/render';
 
@@ -15,6 +16,8 @@ const exec = promisify(execFile);
 const RED = 'rgb(156,0,0)';
 const BLUE = 'rgb(0,0,255)';
 const BLACK = 'rgb(0,0,0)';
+const CMYK_GREEN = 'rgb(0,171,79)';
+const RGB_GREEN = 'rgb(0,255,0)';
 type Ink = { kind: 'glyph' | 'rule'; text: string; color: string };
 
 // Record what the real painter sends to the canvas. Missing fonts select its plain-text
@@ -51,9 +54,23 @@ function assertWord(ink: Ink[], word: string, color: string): void {
 
 test('PDF grayscale, RGB and CMYK colors keep their expected values', () => {
   assert.equal(pdfColor('0 g 0 G'), BLACK);
+  assert.equal(pdfColor('0.55 g 0.55 G'), 'rgb(140,140,140)');
   assert.equal(pdfColor('0.612 0 0 rg 0.612 0 0 RG'), RED);
   assert.equal(pdfColor('0 0 1 rg'), BLUE);
-  assert.equal(pdfColor('0 1 1 0 k'), 'rgb(255,0,0)');
+  assert.equal(pdfColor('0 1 0 rg'), RGB_GREEN);
+  assert.equal(pdfColor('1 0 1 0 k 1 0 1 0 K'), CMYK_GREEN);
+  assert.equal(pdfColor('1 0 1 0 K'), CMYK_GREEN);
+  assert.equal(pdfColor('1 0 1 0 k 0 0 1 RG'), CMYK_GREEN);
+  assert.equal(pdfColor('1 0 1 0 K 0 0 1 rg'), BLUE);
+  assert.equal(pdfColor('0 1 1 0 k'), 'rgb(255,46,23)');
+  assert.equal(pdfColor('0 0 0 1 k'), 'rgb(44,46,53)');
+  assert.equal(pdfColor('0 0 0 0 k'), 'rgb(255,255,255)');
+});
+
+test('CMYK colors reject non-numeric and non-finite operands or results', () => {
+  assert.equal(pdfColor('invalid 0 1 0 k'), undefined);
+  assert.equal(pdfColor('Infinity 0 1 0 k'), undefined);
+  assert.equal(pdfColor('1e308 0 1 0 k'), undefined);
 });
 
 test('current colorstack command selects that stack after another stack was active', () => {
@@ -66,6 +83,78 @@ test('current colorstack command selects that stack after another stack was acti
     ['c', 7, 3, ''], glyph('B'),
   ]);
   assert.deepEqual(ink.map((it) => it.color), [RED, BLUE, RED, BLUE]);
+});
+
+test('DeviceCMYK revision text remains the same color before, during and after a live edit', {
+  skip: realEngineUnavailable, timeout: 90000,
+}, async () => {
+  const fixture = await realEngineFixture({ source: String.raw`\documentclass{article}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{amsmath,hyperref}
+\hypersetup{colorlinks=true,citecolor=Green}
+\newenvironment{RevisionBlock}{\color{Green}}{\ignorespacesafterend}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\begin{document}
+\textcolor{Green}{GREENMARK \rule{45pt}{12pt}}\par
+\textcolor{green}{RGBGREEN \rule{45pt}{12pt}}\par
+\begin{RevisionBlock}
+SCOPEMARK plain text with \textcolor{blue}{BLUENESTED} RESTOREDMARK.
+
+\begin{equation*}
+  \frac{a}{b}=c.
+\end{equation*}
+
+CONTINUEDMARK stays green.
+\end{RevisionBlock}
+
+BLACKMARK cites \cite{synthetic}.
+\begin{thebibliography}{1}
+\bibitem{synthetic} Synthetic reference.
+\end{thebibliography}
+\end{document}
+` });
+  const paint = (dl: DisplayList): Ink[] => {
+    const { ink, painter } = recorder();
+    painter.draw(dl, dl.other);
+    for (const row of dl.lines) painter.draw(dl, row.items);
+    return ink;
+  };
+  try {
+    const initial = await fixture.start();
+    assert.equal(initial.pages_total, 1);
+    assert.equal(initial.pages_changed[0].exact, true);
+    const ink = paint(initial.pages_changed[0].dl);
+    for (const word of ['GREENMARK', 'SCOPEMARK', 'RESTOREDMARK', 'CONTINUEDMARK']) {
+      assertWord(ink, word, CMYK_GREEN);
+    }
+    assertWord(ink, 'RGBGREEN', RGB_GREEN);
+    assertWord(ink, 'BLUENESTED', BLUE);
+    assertWord(ink, 'BLACKMARK', BLACK);
+    assert.deepEqual(ink.filter(it => it.kind === 'rule').map(it => it.color),
+      [CMYK_GREEN, RGB_GREEN, CMYK_GREEN], 'swatches and fraction rule must use the correct color model');
+    const glyphs = ink.filter(it => it.kind === 'glyph');
+    const cite = 'BLACKMARKcites[1]';
+    const at = glyphs.map(it => it.text).join('').indexOf(cite);
+    assert.notEqual(at, -1, 'missing synthetic citation');
+    assert.equal(glyphs[at + cite.indexOf('1')].color, CMYK_GREEN);
+
+    const update = await fixture.editMarker('CONTINUEDMARK');
+    assert.equal(update.versions.engine_generation, initial.versions.engine_generation);
+    assertWord(paint(update.dl), 'CONTINUEDMARKX', CMYK_GREEN);
+    const revision = update.versions.source_revision;
+    const latest = await fixture.layout(revision);
+    assert.equal(latest.versions.source_revision, revision);
+    const pages = new Map(initial.pages_changed.map(page => [page.page, page]));
+    for (const event of fixture.events) {
+      if (event.event === 'LayoutUpdate' && event.versions.source_revision === revision) {
+        for (const page of event.pages_changed) pages.set(page.page, page);
+      }
+    }
+    const page = pages.get(1)!;
+    assert.equal(page.exact, true);
+    assertWord(paint(page.dl), 'CONTINUEDMARKX', CMYK_GREEN);
+  } finally { await fixture.close(); }
 });
 
 // Release verification uses the complete packaged support with RTEX_TEST_BUNDLED=1.

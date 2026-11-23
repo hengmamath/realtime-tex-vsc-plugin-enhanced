@@ -10,12 +10,36 @@ import { WorkerMessageHandler } from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const bundle = await build({
   absWorkingDir: root, bundle: true, write: false, platform: 'browser', format: 'iife', globalName: 'pdf', logLevel: 'silent',
-  stdin: { resolveDir: root, contents: `export * from './webview/pdf'; export { twoPagePdf } from './test/pdfFixture';` },
+  stdin: { resolveDir: root, contents: `export * from './webview/pdf'; export { pdfColor } from './webview/render'; export { twoPagePdf } from './test/pdfFixture';` },
   plugins: [{ name: 'real-pdfjs', setup(build) {
     build.onResolve({ filter: /^pdfjs-dist\// }, () => ({ path: 'pdfjs', namespace: 'host' }));
     build.onLoad({ filter: /.*/, namespace: 'host' }, () => ({ contents:
       'export const { getDocument, PDFWorker, GlobalWorkerOptions } = globalThis.pdfjs;' }));
   } }],
+});
+
+test('native DeviceCMYK colors match bundled PDF.js RGB bytes', async () => {
+  const context = { pdfjs, Uint8Array };
+  vm.runInNewContext(bundle.outputFiles[0].text, context);
+  const groups = [
+    ['1 0 1 0', '1 1 0 0'],
+    ['0.94 0.11 0 0', '0.91 0 0.88 0.12'],
+    ['0 1 1 0', '0 0 0 1'],
+    ['0 0 0 0', '0.41 0.22 0.34 0.56'],
+  ];
+  for (const colors of groups) {
+    const doc = await context.pdf.openPdf(new Uint8Array(Buffer.from(context.pdf.twoPagePdf(colors, 'k'))));
+    try {
+      for (let i = 0; i < colors.length; i++) {
+        const list = await (await doc.getPage(i + 1)).getOperatorList();
+        const j = list.fnArray.indexOf(pdfjs.OPS.setFillRGBColor);
+        assert.ok(j >= 0);
+        const expected = `rgb(${Array.from(list.argsArray[j]).join(',')})`;
+        assert.equal(context.pdf.pdfColor(`${colors[i]} k`), expected);
+        assert.equal(context.pdf.pdfColor(`${colors[i]} K`), expected);
+      }
+    } finally { await doc.destroy(); }
+  }
 });
 
 test('PDF cleanup and failed opens preserve other documents on the shared worker', { timeout: 10000 }, async t => {

@@ -8,6 +8,10 @@ tag v3.39.0, the version the bundle reports).
 
 ## pdf.js (pdfjs-dist 4.10.38), Mozilla Foundation — Apache License 2.0
 
+The native DeviceCMYK conversion in `webview/cmyk.ts` is adapted from
+`src/core/colorspace.js` (`DeviceCmykCS`) in PDF.js 4.10.38, copyright 2012
+Mozilla Foundation, under the same license.
+
 ```text
 
                                  Apache License

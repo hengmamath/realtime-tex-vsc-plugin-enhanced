@@ -630,7 +630,7 @@ fn segment_body_skipping(
                 heading_body = false;
                 waiting_run_in_body = false;
                 split_pending = false;
-            } else if (heading && (cur_kind == SpanKind::Body || heading_body || waiting_run_in_body)) || split_pending {
+            } else if (heading && (cur_kind != SpanKind::Heading || heading_body || waiting_run_in_body)) || split_pending {
                 // a heading command starts a new unit even without a blank line, and a unit ends
                 // after a heading or a block environment
                 flush(out, cur_start.unwrap(), *lstart, cur_kind);
@@ -1535,6 +1535,54 @@ mod tests {
             assert_eq!(fb.spans[1].id, head_id);
             assert!(fb.span_text(head_id).unwrap().contains("Edited continued prose"));
             assert_eq!(fb.spans.iter().map(|s| (s.range.clone(), s.kind)).collect::<Vec<_>>(), segment(&fb.text, &[]));
+        }
+    }
+
+    #[test]
+    fn capture_boundary_heading_after_display_math() {
+        for env in ["equation", "align", "align*"] {
+            let paragraph = format!("Estimate follows.\n\\begin{{{env}}}\nx=x\n\\end{{{env}}}\n");
+            let source = format!("{paragraph}\\subsection{{Next}}\nOpening paragraph.\n");
+            let mut ids = IdAllocator(0);
+            let mut fb = FileBuf::new(&source, &mut ids, 1);
+            let texts: Vec<_> = fb.spans.iter()
+                .map(|s| (fb.text[s.range.clone()].to_string(), s.kind)).collect();
+            assert_eq!(texts, vec![
+                (paragraph.clone(), SpanKind::Env),
+                ("\\subsection{Next}\n".into(), SpanKind::Heading),
+                ("Opening paragraph.\n".into(), SpanKind::Body),
+            ], "{env}");
+            let previous = fb.spans[0].id;
+            fb.learn_run_in_headings(&["subsection".into()], &mut ids, 1);
+            assert_eq!(fb.spans.len(), 2, "{env}");
+            assert_eq!(fb.span_text(previous), Some(paragraph.as_str()));
+            assert_eq!(fb.span_text(fb.spans[1].id),
+                Some("\\subsection{Next}\nOpening paragraph.\n"));
+        }
+    }
+
+    #[test]
+    fn capture_boundary_run_in_heading_before_block() {
+        for env in ["lemma", "proof"] {
+            let heading = "\\subsection{Next}\n\n% keep the heading metadata\n";
+            let block = format!("\\begin{{{env}}}\nBLOCKCONTROL holds.\n\\end{{{env}}}\n");
+            let source = format!("{heading}{block}\nLater paragraph.\n");
+            let mut ids = IdAllocator(0);
+            let mut fb = FileBuf::with_block_envs(&source, &mut ids, 1, vec![env.into()]);
+            fb.learn_run_in_headings(&["subsection".into()], &mut ids, 1);
+            let texts: Vec<_> = fb.spans.iter()
+                .map(|s| (fb.text[s.range.clone()].to_string(), s.kind)).collect();
+            assert_eq!(texts, vec![
+                (format!("{heading}{block}"), SpanKind::Env),
+                ("Later paragraph.\n".into(), SpanKind::Body),
+            ], "{env}");
+            let block_id = fb.spans[0].id;
+            let later = fb.spans[1].id;
+            let at = fb.text.find("BLOCKCONTROL").unwrap();
+            let changed = fb.apply(&Edit { start_byte: at, end_byte: at, text: "Edited ".into() }, &mut ids, 2);
+            assert_eq!(changed.touched, vec![block_id]);
+            assert!(changed.added.is_empty() && changed.removed.is_empty());
+            assert_eq!(fb.spans[1].id, later);
         }
     }
 

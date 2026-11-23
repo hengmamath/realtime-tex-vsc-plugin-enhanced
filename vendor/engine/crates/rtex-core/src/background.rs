@@ -1527,8 +1527,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn snapshot_replaces_a_socket_target_with_the_current_input() {
-        // Unix-domain socket addresses need a short path even when TMPDIR is long.
-        let root = PathBuf::from(format!("/tmp/rtex-snapshot-socket-{}", std::process::id()));
+        // A relative fixture path keeps socket addresses short and inside the test workspace.
+        let root = PathBuf::from(format!(".rtex-snapshot-socket-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let project = root.join("project");
         let snapshot = root.join("snapshot");

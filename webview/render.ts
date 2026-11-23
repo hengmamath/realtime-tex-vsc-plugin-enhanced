@@ -5,6 +5,7 @@ import type { DisplayList, FontDesc, Item, Line } from '../src/protocol';
 import { imageInfo } from '../src/resourceUsage';
 import { NativeFontRegistry, drawNativeGlyph, type NativeTextState } from './nativeFont';
 import { nativeGlyphRun } from './nativeRun';
+import { cmykToCss } from './cmyk';
 import { type Mat, mul, TransformState } from './affine';
 export { type Mat, IDENTITY, mul } from './affine';
 
@@ -25,7 +26,7 @@ export function pdfColor(data: string): string | undefined {
       css = rgb(r, g, b);
     } else if ((op === 'k' || op === 'K') && i >= 4) {
       const [c, m, y, k] = n(4);
-      css = rgb((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k));
+      css = cmykToCss(c, m, y, k);
     } else continue;
     if (op === op.toLowerCase()) fill ??= css;
     else stroke ??= css;

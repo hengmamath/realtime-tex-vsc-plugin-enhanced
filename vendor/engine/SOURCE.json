@@ -6,7 +6,7 @@
     "commit": "e0ad11765ec016846b6e07619081f0528621636b",
     "license": "MIT"
   },
-  "enhancedVersion": "0.0.5+live.24",
+  "enhancedVersion": "0.0.5+live.25",
   "patch": {
     "path": "resources/rtex-engine/source.patch",
     "sha256": "ec4a5271e240acdcc7a2dbbb0e619d230fcefa3c5fd33175d692f6b9a4203059"
@@ -25,11 +25,11 @@
       "upstreamGitBlob": "291e49112717cb5040cd62e5b125f6030fc24791"
     },
     "Cargo.lock": {
-      "sha256": "e4466bd0176e307e8346e000cd514795513adf44939a4ea010dab578276fbeb4",
+      "sha256": "21fc46c920d59ce310e9147ffe43f48cb37d623b7bff73ed35885a772558817b",
       "upstreamGitBlob": "3770843fb848ef764fdee45dff53d7d9f13b3576"
     },
     "Cargo.toml": {
-      "sha256": "0d1692973953ec2f28a90623dcd5d1a05e5ba4f0d27b5ebdfdd3f3604b32dfd2",
+      "sha256": "67d941d8f4cf7c57a895f45fd69b0b25cf03c446b20039154edcbe340d7bc3f0",
       "upstreamGitBlob": "13063d5eccc5d9fcecd43cc7e1d5de6646d47f92"
     },
     "LICENSE": {
@@ -141,7 +141,7 @@
       "upstreamGitBlob": "87676764f7ad717ec6ce0584c2551a9abbf30e03"
     },
     "crates/rtex-core/src/background.rs": {
-      "sha256": "725c19688a2735cb303045f00d7a6c457188eb5f0369e9b71487404d2d66652d",
+      "sha256": "0c4cde7f565ac88b5a75399c950489d2d65761bfd57ac4271d98b6294b020953",
       "upstreamGitBlob": "b6786896f26b97dcca80cec36bf2062444600709"
     },
     "crates/rtex-core/src/capture.rs": {
@@ -149,7 +149,7 @@
       "upstreamGitBlob": "7946a3db5b5a32c7137e48423b99ad266c60caac"
     },
     "crates/rtex-core/src/document.rs": {
-      "sha256": "e09ea63c152dd1bbba49039210a4e1bbe13a844f4acabb49b61cdcbcd67d8510",
+      "sha256": "69482b18f74ccb20017b0ba3e684e3e6ab68f826c08a105e3dff8b679465ccd6",
       "upstreamGitBlob": "86c071a9d1dbb02f844aba42290bc998caf9e439"
     },
     "crates/rtex-core/src/eligibility.rs": {
@@ -169,7 +169,7 @@
       "upstreamGitBlob": "14efa040a07746a7e2c0539a38cc8678c4899b29"
     },
     "crates/rtex-core/src/layout.rs": {
-      "sha256": "fbcd43238d878083bceb6e271d1cc28f80c0983d3bcfaacccec834c5f0125fda",
+      "sha256": "6e45271a94c857434510cecf9423e181e93c57cd4a72777a929d929b4b5ab79e",
       "upstreamGitBlob": "838f5071ce4e8c89a41d71f3546133adbfbb7b9b"
     },
     "crates/rtex-core/src/lib.rs": {

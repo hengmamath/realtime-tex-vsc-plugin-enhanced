@@ -1,7 +1,7 @@
 // A synthetic two-page PDF, generated in memory so tests never need a committed PDF.
-export function twoPagePdf(colors = ['1 0 0', '0 0 1']): string {
+export function twoPagePdf(colors = ['1 0 0', '0 0 1'], operator: 'rg' | 'k' = 'rg'): string {
   const stream = (color: string) => {
-    const content = `${color} rg 0 0 100 100 re f\n`;
+    const content = `${color} ${operator} 0 0 100 100 re f\n`;
     return `<< /Length ${content.length} >>\nstream\n${content}endstream`;
   };
   const objects = [

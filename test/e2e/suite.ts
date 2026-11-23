@@ -734,8 +734,8 @@ async function sourceSyncSteps(api: Api, folder: string, step: (description: str
         page_width: 600 * sp, page_height: 800 * sp, flags: [],
         images_info: { '1': { file: imageFile, page: 1 }, '2': { file: imageFile, page: 2 } },
         other: [['i', 1, 50 * sp, 80 * sp, 100 * sp, 100 * sp], ['i', 2, 200 * sp, 80 * sp, 100 * sp, 100 * sp]] } };
-      const sendImage = (colors?: string[]) => panel.webview.postMessage({ type: 'resources', fonts: [],
-        images: [[imageFile, { kind: 'pdf', mime: 'application/pdf', data: new Uint8Array(Buffer.from(twoPagePdf(colors))) }]] });
+      const sendImage = (colors?: string[], operator?: 'rg' | 'k') => panel.webview.postMessage({ type: 'resources', fonts: [],
+        images: [[imageFile, { kind: 'pdf', mime: 'application/pdf', data: new Uint8Array(Buffer.from(twoPagePdf(colors, operator))) }]] });
       await sendImage();
       await panel.webview.postMessage({ type: 'layout', pagesTotal: 1, placements: [], keepFromRevision: null, pdf: null, pages: [imagePage] });
       const colorsMatch = (ui: UiState, colors: number[][]) => colors.every((color, i) =>
@@ -744,6 +744,14 @@ async function sourceSyncSteps(api: Api, folder: string, step: (description: str
       await sendImage(['0 1 0', '1 0 1']);
       await waitForUi('all PDF image pages refreshed after file replacement', ui => colorsMatch(ui, [[0, 255, 0], [255, 0, 255]]));
       step('one PDF file draws its selected pages distinctly and refreshes both decoded pages after replacement');
+
+      await sendImage(['0 0 0 0', '1 0 1 0'], 'k');
+      await panel.webview.postMessage({ type: 'layout', pagesTotal: 1, placements: [], keepFromRevision: null, pdf: null,
+        pages: [{ ...imagePage, dl: { ...imagePage.dl,
+          other: [['c', 0, 0, '1 0 1 0 k'], ['r', 50 * sp, 80 * sp, 100 * sp, 100 * sp],
+            ['i', 2, 200 * sp, 80 * sp, 100 * sp, 100 * sp]] } }] });
+      await waitForUi('native and PDF.js CMYK green swatches agree', ui => colorsMatch(ui, [[0, 171, 79], [0, 171, 79]]));
+      step('native and PDF.js painting use the same DeviceCMYK color');
 
       await panel.webview.postMessage({ type: 'reset' });
       await inspectUi(undefined, 'zoom100');

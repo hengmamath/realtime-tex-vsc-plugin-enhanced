@@ -166,7 +166,7 @@ pub fn snapshot_spans_of(
             let text = &fb.text[sp.range.clone()];
             let reasons: Vec<_> = crate::eligibility::classify_source(text, policy).1.into_iter()
                 .filter(|r| !matches!(r, crate::eligibility::Reason::RunInHeading(name)
-                    if sp.kind == SpanKind::Heading && fb.run_in_headings.contains(name)))
+                    if fb.run_in_headings.contains(name)))
                 .collect();
             let background_only =
                 matches!(sp.kind, SpanKind::Preamble | SpanKind::Trailer) || !reasons.is_empty();
@@ -359,9 +359,8 @@ impl LayoutStore {
                 uids: vec![u.uid],
             });
         }
-        // Consecutive paragraphs, optionally after a non-run-in heading, form one composite
-        // unit when they share a span: the fast path typesets that span as one box, with all
-        // members' rows in order. The first member provides the context.
+        // Composite units replay all member rows from the first context. A pending run-in
+        // heading must also replay with its following block, before its everypar is armed.
         let mut idx_by_span: HashMap<ParaId, Vec<usize>> = HashMap::new();
         for (i, eu) in self.units.iter().enumerate() {
             if let Some(id) = eu.span {
@@ -371,13 +370,22 @@ impl LayoutStore {
         let mut merged_away: Vec<usize> = Vec::new();
         for (id, idxs) in idx_by_span.iter() {
             let source_span = snapshot.iter().find(|s| s.id == *id).unwrap();
+            let pending_run_in_block = idxs.len() == 2 && idxs[1] == idxs[0] + 1 && {
+                let heading = &self.units[idxs[0]].captured;
+                let block = &self.units[idxs[1]].captured;
+                heading.kind == "heading" && heading.runin && heading.nest == 0
+                    && heading.placements.is_empty()
+                    && block.kind == "env" && block.nest == 0 && !block.placements.is_empty()
+                    && !crate::eligibility::FLOAT_ENVS.contains(&block.name.as_deref().unwrap_or(""))
+                    && block.end_line.is_some_and(|end| end <= source_span.last_line)
+            };
             if idxs.len() < 2
-                || !idxs.iter().enumerate().all(|(k, i)| {
+                || (!pending_run_in_block && !idxs.iter().enumerate().all(|(k, i)| {
                     let c = &self.units[*i].captured;
                     (c.kind == "par" && c.nest == 1)
                         || (k == 0 && c.kind == "heading" && c.nest == 0 && !c.runin
                             && idxs.windows(2).all(|pair| pair[1] == pair[0] + 1))
-                })
+                }))
                 || (self.units[idxs[0]].captured.kind == "heading" && idxs.iter().any(|i| {
                     let c = &self.units[*i].captured;
                     c.kind == "par" && snapshot.iter().any(|s| {
@@ -689,6 +697,11 @@ impl LayoutStore {
                 }
             }
             member_rows.sort_by_key(|(row, _, _)| *row);
+            // Only the pending run-in composite admits an intentionally rowless first member.
+            if member_rows.is_empty() && unit.captured.kind == "heading" && unit.captured.runin
+                && unit.uids.len() == 2 && *uid == unit.uid {
+                continue;
+            }
             if member_rows.is_empty()
                 || member_rows.iter().enumerate().any(|(i, (row, _, _))| *row != i as i64 + 1)
             {
@@ -1725,6 +1738,71 @@ mod placement_tests {
         let mut store = LayoutStore::default();
         store.install(&cap, snapshot, 1).unwrap();
         (store, id)
+    }
+
+    #[test]
+    fn capture_boundary_learned_run_in_block_has_live_snapshot_status() {
+        for name in ["paragraph", "subparagraph"] {
+            let source = format!("\\{name}{{Title}}\n\\begin{{proof}}\nBLOCKCONTROL holds.\n\\end{{proof}}\n");
+            let mut ids = crate::document::IdAllocator(0);
+            let mut fb = crate::document::FileBuf::new(&source, &mut ids, 1);
+            let policy = crate::eligibility::Policy::default();
+            assert!(snapshot_spans_of(&fb, "main.tex", &policy, false)[0].background_only);
+            fb.learn_run_in_headings(&[name.into()], &mut ids, 1);
+            let snapshot = snapshot_spans_of(&fb, "main.tex", &policy, false);
+            assert_eq!(snapshot.len(), 1);
+            assert!(!snapshot[0].background_only, "{name}: learned composite must get a live marker");
+        }
+    }
+
+    #[test]
+    fn capture_boundary_pending_run_in_heading_and_block_keep_the_pre_heading_context() {
+        let capture = serde_json::json!({
+            "version": 1, "jobname": "main", "pages": 0,
+            "units": [
+                {"uid": 10, "kind": "heading", "name": "subsection", "runin": true, "nest": 0,
+                 "begin_line": 3, "end_line": 3, "ints": {"hangafter": 1},
+                 "advanced": {"subsection": 1}},
+                {"uid": 11, "kind": "env", "name": "theorem", "nest": 0,
+                 "begin_line": 3, "end_line": 5, "seqs": [1], "rows": 1,
+                 "everypar": "pending heading", "advanced": {"theorem": 1},
+                 "placements": [{"page": 1, "row": 1, "x": 10, "y": 20, "w": 50, "h": 5, "d": 0}]}
+            ],
+            "paragraphs": [{"seq": 1, "groupcode": "", "nest": 1, "end_line": 5,
+                "flags": {"glyphs": 1}}]
+        });
+        let source = "\\documentclass{article}\n\\begin{document}\n\\subsection{Title}\\begin{theorem}\nBLOCKCONTROL\n\\end{theorem}\n\n\\end{document}\n";
+        let (mut store, id) = install_composite_source(capture.clone(), source);
+        let unit = store.unit(id).expect("a pending heading and its block must replay together");
+        assert_eq!(unit.kind(), "heading");
+        assert_eq!(unit.uids, vec![10, 11]);
+        assert_eq!(unit.rows(), 1);
+        assert_eq!(unit.captured.everypar, "");
+        assert_eq!(unit.context_json()["ints"]["hangafter"], 1);
+        assert_eq!(unit.advanced(), BTreeMap::from([("subsection".into(), 1), ("theorem".into(), 1)]));
+        assert_eq!(store.mapped_units().len(), 1);
+        let placement = store.unit(id).unwrap().captured.placements[0].clone();
+        let fast = DisplayList { lines: vec![Line {
+            unit: 11, row: 1, x: placement.x, y: placement.y,
+            w: placement.w, h: placement.h, d: placement.d, ..Default::default()
+        }], ..Default::default() };
+        store.pages.insert(1, fast.clone());
+        assert!(!store.geometry_changed(id, &fast), "an empty pending heading does not change row geometry");
+        store.pages.get_mut(&1).unwrap().lines.clear();
+        assert!(store.geometry_changed(id, &fast), "missing block rows still require correction");
+        for (index, field, value) in [
+            (0, "runin", serde_json::json!(false)),
+            (0, "placements", serde_json::json!([{"page": 1, "row": 1, "x": 10, "y": 10, "w": 50, "h": 5, "d": 0}])),
+            (1, "name", serde_json::json!("figure")),
+            (1, "nest", serde_json::json!(1)),
+            (1, "end_line", serde_json::json!(99)),
+            (1, "placements", serde_json::json!([])),
+        ] {
+            let mut unsafe_capture = capture.clone();
+            unsafe_capture["units"][index][field] = value;
+            let (store, id) = install_composite_source(unsafe_capture, source);
+            assert!(store.unit(id).is_none(), "unsafe composite: unit {index}, {field}");
+        }
     }
 
     #[test]
