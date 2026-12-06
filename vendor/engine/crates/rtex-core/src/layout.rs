@@ -191,6 +191,8 @@ pub struct LayoutStore {
     pub context_revision: u64,
     /// `source_revision` of the snapshot the latest layout was compiled from.
     pub snapshot_revision: Revision,
+    /// A final, error-free pass captured the current source when this layout was installed.
+    pub(crate) clean_final_capture: bool,
     pub units: Vec<EngineUnit>,
     pub by_span: HashMap<ParaId, usize>,
     pub pages: BTreeMap<i64, DisplayList>,

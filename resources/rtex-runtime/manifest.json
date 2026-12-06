@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "platform": "darwin-arm64",
-  "version": "0.0.5+live.25",
+  "version": "0.0.5+live.26",
   "sourceCommit": "e0ad11765ec016846b6e07619081f0528621636b",
   "engine": {
     "relativePath": "../rtex-engine/darwin-arm64/rtex",
-    "sha256": "1fd44f9413685c4e7a545d314bd0703b1403905ecdeb2a73a66e3850c3394eeb"
+    "sha256": "6679ccec7ad9575e2734036e447bca66224243e1d63764fd49ae3877841fd0a9"
   },
   "texFiles": {
     "latex/rtex-capture.sty": "30df3d447747d47f54c1eaf0bf8a6b07848b61fd7966543acfcd85ab01a19a03",

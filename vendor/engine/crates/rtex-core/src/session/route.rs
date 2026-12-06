@@ -61,7 +61,7 @@ impl Shared {
         let (leak, internal_error, cost_blocked, recovery) = {
             let live = self.live.lock();
             (
-                live.get(span.id).and_then(|u| u.leak.clone()),
+                live.get(span.id).and_then(|u| u.leak.as_deref()).map(leak_reason),
                 live.internal_error_for(span.id, layout.layout_version),
                 live.get(span.id).filter(|u| !u.cost.allows(Instant::now()))
                     .map(|u| u.cost.estimate().unwrap_or(self.cfg.fast_budget).as_millis() as u64),
@@ -113,8 +113,11 @@ impl Shared {
                         .probe_for(span.id, layout.layout_version);
                     match verdict {
                         Some(ProbeVerdict::Verified) => {}
-                        Some(ProbeVerdict::Mismatch(why)) | Some(ProbeVerdict::Leak(why)) => {
+                        Some(ProbeVerdict::Mismatch(why)) => {
                             reasons.push(format!("unverified: {why}"))
+                        }
+                        Some(ProbeVerdict::Leak(names)) => {
+                            reasons.push(format!("unverified: {}", leak_reason(&names)))
                         }
                         None if cache_vouched && !captured_run_in => pics_required = true,
                         None => {

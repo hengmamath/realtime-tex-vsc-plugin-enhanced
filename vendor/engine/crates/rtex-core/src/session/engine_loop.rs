@@ -184,7 +184,7 @@ fn take_ready_request(
                         .is_some_and(|sp| sp.last_revision <= req.versions.source_revision)
                     && live
                         .get(id)
-                        .is_none_or(|u| !u.warmup_failed && u.recovery.is_none())
+                        .is_none_or(|u| !u.warmup_failed && u.recovery.is_none() && u.leak.is_none())
             } else {
                 files
                     .get(&req.source_file)
@@ -204,7 +204,8 @@ fn take_ready_request(
                 let semantic_stale = s.semantic_change.lock().as_ref().is_some_and(|change|
                     change.revision > layout.snapshot_revision && change.origin != id);
                 if req.versions.context_revision != layout.context_revision
-                    || req.versions.layout_version != layout.layout_version || semantic_stale {
+                    || req.versions.layout_version != layout.layout_version || semantic_stale
+                    || live.get(id).is_some_and(|u| u.leak.is_some()) {
                     reroute.push(pending.remove(&id).unwrap());
                     continue;
                 }
@@ -337,7 +338,14 @@ impl EngineLoop {
         let srv = self.server.as_mut().unwrap();
         let result = srv.recv();
         srv.timeout = compile_timeout(&s.cfg);
-        let Some(fl) = s.link.lock().inflight.take() else {
+        let inflight = {
+            let mut link = s.link.lock();
+            if matches!(&result, Ok(Response::Result(cr)) if !cr.leaks.is_empty()) {
+                link.writer = None;
+            }
+            link.inflight.take()
+        };
+        let Some(fl) = inflight else {
             return true;
         };
         let failure = match result {
@@ -728,11 +736,12 @@ impl EngineLoop {
         wanted_gen: u64,
     ) -> ProbeOutcome {
         let s = self.s.clone();
-        let (text, lv) = {
+        let (text, lv, snapshot_revision) = {
             let layout = s.layout.lock();
             (
                 layout.snapshot_text(req.par_id).map(|t| t.to_string()),
                 layout.layout_version,
+                layout.snapshot_revision,
             )
         };
         // bound first: a guard in a `match` scrutinee would live through the arms, and the
@@ -793,10 +802,7 @@ impl EngineLoop {
                     )),
                     Ok((cr, _)) => {
                         if !cr.leaks.is_empty() {
-                            ProbeVerdict::Leak(format!(
-                                "the unit redefines \\{}",
-                                cr.leaks.join(", \\")
-                            ))
+                            ProbeVerdict::Leak(cr.leaks)
                         } else if cr.status == "error" {
                             ProbeVerdict::Mismatch(format!(
                                 "probe compile failed: {}",
@@ -848,12 +854,11 @@ impl EngineLoop {
                 parking_lot::MutexGuard::unlocked(link, || demote_span(&s, &req, &why));
                 ProbeOutcome::Done
             }
-            ProbeVerdict::Leak(why) => {
+            ProbeVerdict::Leak(names) => {
+                link.writer = None;
                 parking_lot::MutexGuard::unlocked(link, || {
-                    s.live.lock().unit(req.par_id).leak = Some(why.clone());
-                    demote_span(&s, &req, &why);
-                    // the server's state is no longer the document's: start over
-                    s.engine_generation.fetch_add(1, Ordering::SeqCst);
+                    let _publication = s.publication.lock();
+                    restart_after_leak(&s, &req, names, snapshot_revision, wanted_gen);
                     self.drop_server();
                 });
                 ProbeOutcome::Done
@@ -918,6 +923,49 @@ pub(super) fn demote_span(s: &Shared, req: &FastRequest, why: &str) {
             .ok();
     }
     s.need_pass();
+}
+
+/// The caller holds the publication gate, so a completed layout cannot race the leak verdict.
+fn restart_after_leak(
+    s: &Shared,
+    req: &FastRequest,
+    mut names: Vec<String>,
+    compiled_revision: Revision,
+    wanted_gen: u64,
+) {
+    if s.engine_generation.compare_exchange(wanted_gen, wanted_gen + 1,
+        Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    s.pending_signal.0.send(()).ok();
+    let already_corrected = {
+        let layout = s.layout.lock();
+        if req.warmup {
+            // Ignore names that came only from the appended font exercise.
+            names.retain(|name| layout.snapshot_text(req.par_id)
+                .is_some_and(|source| control_words(source).any(|word| word == name)));
+        }
+        layout.clean_final_capture
+            && layout.snapshot_revision > compiled_revision
+            && layout.snapshot_revision == s.source_revision.load(Ordering::SeqCst)
+            && leak_resolved(&layout, req.par_id, &names)
+    };
+    let mut live = s.live.lock();
+    if s.preamble_revision.load(Ordering::SeqCst) > compiled_revision {
+        return;
+    }
+    if req.warmup {
+        let unit = live.unit(req.par_id);
+        unit.warmup_failed = true;
+        if !names.is_empty() {
+            unit.leak = Some(names);
+        }
+    } else if !already_corrected {
+        let why = leak_reason(&names);
+        live.unit(req.par_id).leak = Some(names);
+        drop(live);
+        demote_span(s, req, &why);
+    }
 }
 
 pub(super) fn engine_failed(
@@ -1117,12 +1165,7 @@ pub(super) fn handle_result(
     if !cr.leaks.is_empty() {
         // before any early return: the compile changed the meaning of a control sequence it
         // mentions, so the server is no longer the document's state whatever else happened.
-        // Demote the span until the preamble changes and restart the engine.
-        let why = format!("the unit redefines \\{}", cr.leaks.join(", \\"));
-        s.live.lock().unit(req.par_id).leak = Some(why.clone());
-        demote_span(s, &req, &why);
-        s.engine_generation.fetch_add(1, Ordering::SeqCst);
-        s.pending_signal.0.send(()).ok();
+        restart_after_leak(s, &req, cr.leaks, req.versions.source_revision, wanted_gen);
         return;
     }
     if s.cfg.debug_dir.is_some() {
@@ -2024,6 +2067,97 @@ mod tests {
         req.versions.layout_version = layout.layout_version;
         req.versions.context_revision = layout.context_revision;
         req
+    }
+
+    #[test]
+    fn a_macro_leak_waits_for_a_final_successful_layout() {
+        use crate::capture::{CaptureJson, CaptureResult};
+        let (mut s, _, id) = fixture();
+        let temp = std::env::temp_dir().join(format!("rtex-provisional-leak-{}", std::process::id()));
+        s.cfg.build_dir = temp.join("build");
+        std::fs::create_dir_all(s.cfg.build_dir.join("bg")).unwrap();
+        let mut cap = CaptureResult {
+            out_dir: temp.clone(), jobname: "main".into(),
+            json: CaptureJson { pages: 1, ..Default::default() },
+            pdf: temp.join("main.pdf"), log: temp.join("main.log"),
+            wall: Duration::ZERO, exit_ok: true,
+        };
+        std::fs::write(&cap.pdf, b"synthetic PDF").unwrap();
+        std::fs::write(temp.join("main.rtex-page1.json"),
+            serde_json::to_vec(&DisplayList::default()).unwrap()).unwrap();
+        s.live.lock().unit(id).leak = Some(vec!["over".into()]);
+        let (_, mut spans, rev) = snapshot(&s);
+        deliver_layout(&s, Instant::now(), &cap, 1, false, &mut spans, rev, true);
+        assert!(s.live.lock().get(id).is_some_and(|u| u.leak.is_some()));
+        cap.exit_ok = false;
+        deliver_layout(&s, Instant::now(), &cap, 2, true, &mut spans, rev, false);
+        assert!(s.live.lock().get(id).is_some_and(|u| u.leak.is_some()));
+        cap.exit_ok = true;
+        deliver_layout(&s, Instant::now(), &cap, 2, true, &mut spans, rev, false);
+        assert!(s.live.lock().get(id).is_none_or(|u| u.leak.is_none()));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn a_late_leak_does_not_demote_an_already_corrected_layout() {
+        let (s, events, id) = fixture();
+        replace(&s, id, "Math $1\\over 2$.\n");
+        let req = request(&s, id);
+        replace(&s, id, "Math $1\\overline{2}$.\n");
+        let (_, spans, rev) = snapshot(&s);
+        let cap = crate::capture::CaptureResult {
+            out_dir: PathBuf::new(), jobname: "main".into(), json: Default::default(),
+            pdf: PathBuf::new(), log: PathBuf::new(), wall: Duration::ZERO, exit_ok: true,
+        };
+        {
+            let mut layout = s.layout.lock();
+            layout.install(&cap, spans, rev).unwrap();
+            layout.clean_final_capture = true;
+        }
+        let result = serde_json::from_value(serde_json::json!({
+            "req": 1, "status": "ok", "leaks": ["over"]
+        })).unwrap();
+        handle_result(&s, req, result, Default::default(), Instant::now(), 0);
+        assert_eq!(s.engine_generation.load(Ordering::SeqCst), 1);
+        assert!(s.live.lock().get(id).is_none_or(|u| u.leak.is_none()));
+        assert!(!s.pass_pending());
+        assert!(events.try_iter().all(|e| !matches!(e, Event::BackgroundScheduled { .. })));
+    }
+
+    #[test]
+    fn a_warmup_leak_restarts_the_server_without_scheduling_a_pass() {
+        let (s, _, id) = fixture();
+        let req = warmup(&s, id);
+        let result = serde_json::from_value(serde_json::json!({
+            "req": 1, "status": "ok", "leaks": ["emph"]
+        })).unwrap();
+        handle_result(&s, req, result, Default::default(), Instant::now(), 0);
+        assert_eq!(s.engine_generation.load(Ordering::SeqCst), 1);
+        assert!(s.live.lock().get(id).is_some_and(|u| u.warmup_failed && u.leak.is_none()));
+        assert!(!s.pass_pending());
+        queue_latest(&s, warmup(&s, id));
+        assert!(take_ready_request(&s, 1, Instant::now()).0.is_none());
+    }
+
+    #[test]
+    fn a_warmup_leak_in_the_captured_source_still_blocks_the_unit() {
+        let (s, _, id) = fixture();
+        replace(&s, id, "Math $1\\over 2$.\n");
+        let (_, spans, rev) = snapshot(&s);
+        let cap = crate::capture::CaptureResult {
+            out_dir: PathBuf::new(), jobname: "main".into(), json: Default::default(),
+            pdf: PathBuf::new(), log: PathBuf::new(), wall: Duration::ZERO, exit_ok: true,
+        };
+        s.layout.lock().install(&cap, spans, rev).unwrap();
+        let result = serde_json::from_value(serde_json::json!({
+            "req": 1, "status": "ok", "leaks": ["over", "emph"]
+        })).unwrap();
+        let mut req = request(&s, id);
+        req.warmup = true;
+        handle_result(&s, req, result, Default::default(), Instant::now(), 0);
+        let live = s.live.lock();
+        assert_eq!(live.get(id).and_then(|u| u.leak.as_deref()), Some(&["over".into()][..]));
+        assert!(!s.pass_pending());
     }
 
     #[test]

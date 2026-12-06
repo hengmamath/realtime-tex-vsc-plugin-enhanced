@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.20
+
+- Restore live editing for a corrected paragraph or proof after a successful full compile. Units that still redefine a global command continue to use full compilation.
+
 ## 0.1.19
 
 - Match native DeviceCMYK preview colors to the bundled PDF.js renderer, including named colors and colored citations, without changing live rendering or PDF export.

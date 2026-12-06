@@ -103,7 +103,7 @@ enum ProbeVerdict {
     /// Rows differed, the compile failed, or there was nothing to compare (why).
     Mismatch(String),
     /// The compile changed the meaning of a control sequence it mentions (names).
-    Leak(String),
+    Leak(Vec<String>),
 }
 
 /// How the session decides that a unit may be typeset live.

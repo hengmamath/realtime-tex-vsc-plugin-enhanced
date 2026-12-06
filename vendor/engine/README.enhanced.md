@@ -9,7 +9,7 @@ upstream Git repository.
 - Upstream: <https://github.com/HenryXiaoYang/realtime-tex>
 - Base tag: `v0.0.5`
 - Base commit: `e0ad11765ec016846b6e07619081f0528621636b`
-- Enhanced engine version: `0.0.5+live.25`
+- Enhanced engine version: `0.0.5+live.26`
 - License: MIT; the upstream copyright notice remains in `LICENSE`.
 - Exact original enhancement patch: `../../resources/rtex-engine/source.patch`.
 - Reviewed source inventory and SHA-256 checksums: `SOURCE.json`.
@@ -228,3 +228,5 @@ their own tested binary and release support; this snapshot's existing binary is
 for Apple Silicon macOS only.
 
 Version `0.0.5+live.25` preserves source/capture boundaries when a heading follows display math. A pending run-in heading and its following non-floating block replay together from the pre-heading context. Existing fidelity probes and placement-clearance checks remain required.
+
+Version `0.0.5+live.26` retries normal live eligibility after a successful current full layout captures a unit without the control words that triggered a global redefinition. Known redefinitions still go through the full compile.

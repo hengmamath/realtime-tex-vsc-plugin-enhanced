@@ -1,6 +1,7 @@
 //! Session-level behaviour: routing, events, versions, restart. Skipped without lualatex.
 
 use rtex_core::fixtures::{generate, FontSet, Variant};
+use rtex_core::session::CompileStatus;
 use rtex_core::{Convergence, Edit, Event, Session, SessionConfig};
 use std::time::Duration;
 
@@ -1150,6 +1151,94 @@ fn body_setup_statements_reach_the_server() {
     s.close();
 }
 
+#[test]
+fn corrected_macro_leak_recovers_after_a_successful_layout() {
+    if let Err(e) = rtex_core::texlive::TexLive::discover() {
+        eprintln!("SKIP: {e}");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("rtex-session-{}-macro-leak", std::process::id()));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("main.tex"),
+        r"\documentclass{article}
+\usepackage{amsmath}
+\begin{document}
+Warm up with an ordinary paragraph.
+
+Consider $1\overline{2}$ in this paragraph.
+\end{document}
+",
+    )
+    .unwrap();
+    let mut cfg = SessionConfig::new(&project, "main.tex");
+    cfg.build_dir = root.join("build");
+    cfg.debounce = Duration::from_millis(50);
+    let s = Session::open(cfg).unwrap();
+    wait_layout(&s);
+    let replace = |old: &str, new: &str| {
+        let source = s.document_text("main.tex").unwrap();
+        let pos = source.find(old).unwrap();
+        s.apply_edit("main.tex", Edit {
+            start_byte: pos,
+            end_byte: pos + old.len(),
+            text: new.into(),
+        }).unwrap()
+    };
+    let compile_result = |revision| {
+        let (event, _) = wait(&s, 60, |e| matches!(e, Event::LayoutUpdate {
+            versions, convergence, ..
+        } if versions.source_revision == revision
+            && !matches!(convergence, Convergence::Stale { .. })
+            && !matches!(convergence, Convergence::Converging { reasons, .. }
+                if reasons.iter().any(|reason| reason == "another pass is running"))));
+        let Some(Event::LayoutUpdate { compile, .. }) = event else {
+            panic!("no completed layout for revision {revision}");
+        };
+        compile
+    };
+
+    // amsmath changes the definition of the primitive on its first use.
+    let leak = replace(r"\overline{2}", r"\over{2}");
+    let (event, _) = wait(&s, 60, |e| matches!(e, Event::BackgroundScheduled { edit_id, .. }
+        if *edit_id == leak.edit_id));
+    let Some(Event::BackgroundScheduled { reasons, .. }) = event else {
+        panic!("expected a full compile after the redefinition");
+    };
+    assert!(reasons.iter().any(|why| why.contains(r"redefines \over")));
+    assert_eq!(compile_result(leak.source_revision), CompileStatus::Ok);
+
+    let still_leaks = replace("Consider", "Now consider");
+    assert_eq!(still_leaks.routed, "background", "{:?}", still_leaks.reasons);
+    assert_eq!(compile_result(still_leaks.source_revision), CompileStatus::Ok);
+
+    let broken = replace(r"\over{2}", r"\overline{2}\UndefinedTestCommand");
+    assert!(matches!(
+        compile_result(broken.source_revision),
+        CompileStatus::CompiledWithErrors { .. }
+    ));
+    let still_unverified = replace("Now consider", "Consider");
+    assert_eq!(still_unverified.routed, "background", "{:?}", still_unverified.reasons);
+    assert!(still_unverified.reasons.iter().any(|why| why.contains(r"redefines \over")));
+    compile_result(still_unverified.source_revision);
+
+    let correction = replace(r"\UndefinedTestCommand", "");
+    assert_eq!(correction.routed, "background", "{:?}", correction.reasons);
+    assert_eq!(compile_result(correction.source_revision), CompileStatus::Ok);
+
+    let recovered = replace("Consider", "Now consider");
+    assert_eq!(recovered.routed, "fast", "{:?}", recovered.reasons);
+    let (event, _) = wait(&s, 60, |e| matches!(e, Event::ParagraphUpdate { edit_id, .. }
+        if *edit_id == recovered.edit_id));
+    assert!(
+        matches!(event, Some(Event::ParagraphUpdate { status, fragments, .. })
+            if status.starts_with("ok") && !fragments.is_empty()),
+        "the corrected paragraph should produce visible live rows"
+    );
+    s.close();
+}
+
 /// Probe mode: a unit whose vocabulary is not allow-listed is proven against the layout before
 /// its edits go live; one that cannot be proven stays on the background path; one that leaks a
 /// global definition is demoted and the engine restarted.
@@ -1331,6 +1420,32 @@ fn probe_mode_verifies_and_demotes() {
         )
         .unwrap();
     assert_eq!(r5.routed, "background", "{:?}", r5.reasons);
+
+    step("corrected unit qualifies for a new probe");
+    let original = r"\gdef\leakmacro{leaked} globally and then uses \leakmacro{}";
+    let start = s.document_text("main.tex").unwrap().find(original).unwrap();
+    let corrected = s.apply_edit("main.tex", Edit {
+        start_byte: start,
+        end_byte: start + original.len(),
+        text: r"\scalebox{1.2}{scaled}".into(),
+    }).unwrap();
+    let (layout, _) = wait(&s, 60, |e| matches!(e, Event::LayoutUpdate { versions,
+        convergence: Convergence::Converged, compile: CompileStatus::Ok, ..
+    } if versions.source_revision == corrected.source_revision));
+    assert!(layout.is_some(), "expected a layout containing the corrected unit");
+    let live = s.apply_edit("main.tex", Edit {
+        start_byte: pos,
+        end_byte: pos,
+        text: " live".into(),
+    }).unwrap();
+    assert_eq!(live.routed, "fast", "{:?}", live.reasons);
+    let (result, _) = wait(&s, 60, |e| matches!(e, Event::ParagraphUpdate { edit_id, .. }
+        | Event::BackgroundScheduled { edit_id, .. } if *edit_id == live.edit_id));
+    assert!(
+        matches!(result, Some(Event::ParagraphUpdate { status, fragments, .. })
+            if status.starts_with("ok") && !fragments.is_empty()),
+        "the new probe should let the corrected unit display a live edit"
+    );
     s.close();
 }
 

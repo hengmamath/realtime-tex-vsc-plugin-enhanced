@@ -626,9 +626,9 @@ pub(super) fn deliver_layout(
         // together)
         let mut files = s.files.lock();
         // Capture facts may change source boundaries only while this snapshot is current.
-        if s.source_revision.load(Ordering::SeqCst) == rev
-            && s.preamble_revision.load(Ordering::SeqCst) <= rev
-        {
+        let current_capture = s.source_revision.load(Ordering::SeqCst) == rev
+            && s.preamble_revision.load(Ordering::SeqCst) <= rev;
+        if current_capture {
             let names: Vec<_> = cap.json.units.iter().filter(|u| u.kind == "heading" && u.runin)
                 .filter_map(|u| u.name.clone()).collect();
             let mut changed = false;
@@ -658,6 +658,10 @@ pub(super) fn deliver_layout(
                     catch_up(s, rev);
                     return;
                 }
+                candidate.clean_final_capture = current_capture
+                    && !provisional
+                    && cap.exit_ok
+                    && compile == CompileStatus::Ok;
                 *layout = candidate;
                 // the PDF hosts render degraded pages from: a copy per layout, since the next
                 // pass (started right after this one, a provisional layout's in particular)
@@ -690,6 +694,9 @@ pub(super) fn deliver_layout(
                         .filter(|d| d.severity == "error")
                         .map(|d| (d.file.as_deref(), d.line)),
                 );
+                if layout.clean_final_capture {
+                    s.live.lock().clear_resolved_leaks(&layout);
+                }
                 c
             }
             Err(e) => {
@@ -727,6 +734,9 @@ pub(super) fn deliver_layout(
                     lines: eu.rows(),
                     kind,
                 });
+            }
+            if s.live.lock().get(*id).is_some_and(|u| u.leak.is_some()) {
+                continue;
             }
             let has_ctx = eu.has_context();
             // eligible = capture facts clean AND the span's source passes the allow-list with the

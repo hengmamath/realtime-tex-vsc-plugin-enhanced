@@ -13,10 +13,30 @@
 //!   carries over a layout that typeset the unit broken (a structure still being typed, or a
 //!   TeX error the live engine reported too): that snapshot gives the probe nothing to compare
 //!   with;
-//! - **until the preamble changes** (`on_preamble_change`): a leaked definition, bounded
-//!   recovery history after the unit hung or crashed the engine, and bounded cost samples.
+//! - **until a successful current layout captures corrected source or the preamble changes**:
+//!   a leaked definition;
+//! - **until the preamble changes** (`on_preamble_change`): bounded recovery history and cost samples.
 
 use super::*;
+
+pub(super) fn leak_reason(names: &[String]) -> String {
+    format!("the unit redefines \\{}", names.join(", \\"))
+}
+
+/// Match the Lua leak check's ASCII control words: \overline is not \over.
+pub(super) fn control_words(source: &str) -> impl Iterator<Item = &str> {
+    source.split('\\').skip(1).map(|tail| {
+        let len = tail.bytes().take_while(u8::is_ascii_alphabetic).count();
+        &tail[..len]
+    })
+}
+
+pub(super) fn leak_resolved(layout: &LayoutStore, id: ParaId, names: &[String]) -> bool {
+    layout.snapshot_span(id).is_some_and(|snapshot| {
+        !snapshot.unfinished
+            && !control_words(&snapshot.text).any(|word| names.iter().any(|name| name == word))
+    })
+}
 
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(1);
 /// Initial failure plus two attempts on changed text, across layouts and successful edits.
@@ -158,9 +178,9 @@ pub(super) struct LiveUnit {
     /// A Lua error of the server's own on this unit: (layout version, message). The unit waits
     /// for the pass until the next layout, then gets another chance.
     pub internal_error: Option<(u64, String)>,
+    /// Control words redefined by a live compile. A successful current layout can clear them.
+    pub leak: Option<Vec<String>>,
     // --- until the preamble changes ---
-    /// The compile changed the meaning of a control sequence (a definition leaked).
-    pub leak: Option<String>,
     /// Content hashes that failed, and the cooldown/budget for automatic recovery.
     pub recovery: Option<CrashRecovery>,
     /// A speculative font warm-up failed: do not repeat warm-ups of this unit until the
@@ -327,6 +347,15 @@ impl LiveUnits {
         }
     }
 
+    /// Re-enable normal routing after a successful, current full pass captured the correction.
+    pub fn clear_resolved_leaks(&mut self, layout: &LayoutStore) {
+        for (id, unit) in &mut self.0 {
+            if unit.leak.as_ref().is_some_and(|names| leak_resolved(layout, *id, names)) {
+                unit.leak = None;
+            }
+        }
+    }
+
     /// The preamble changed: the engine restarts, so verdicts, budget marks, recovery history and
     /// leaks about the old engine no longer apply.
     pub fn on_preamble_change(&mut self) {
@@ -423,7 +452,7 @@ mod tests {
                 u.cost.record(Duration::from_millis(1500), Duration::from_millis(50), Some(Duration::from_millis(1300)), false, Instant::now());
             }
             u.internal_error = Some((5, "e".into()));
-            u.leak = Some("\\x".into());
+            u.leak = Some(vec!["x".into()]);
 
         }
         l.unit(b)
