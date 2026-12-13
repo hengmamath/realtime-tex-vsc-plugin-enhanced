@@ -29,6 +29,8 @@ test('status texts', () => {
     /successful full compile before live editing resumes/);
   assert.match(explainReasons(['EngineFailed: this version hung or crashed the live engine; edit the paragraph to retry']),
     /editing the paragraph allows a limited retry/);
+  assert.match(explainReasons(['EngineFailed: automatic recovery attempts are exhausted; a successful full compile of a corrected paragraph allows one more live retry']),
+    /corrected paragraph/);
   assert.match(explainReasons(['EngineFailed: automatic recovery attempts are exhausted; this paragraph stays on the full compile until the preamble changes']),
     /automatic recovery limit/);
   assert.match(explainReasons(['EngineFailed: this layout snapshot hung or crashed during the live probe; a fresh full compile is needed']),

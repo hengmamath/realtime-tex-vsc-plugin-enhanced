@@ -27,13 +27,43 @@ export interface ExitInfo {
 }
 
 interface Pending {
+  edit?: Edit;
+  prior?: ProofEdits;
   resolve(r: Reply): void;
   reject(e: Error): void;
+}
+
+type Edit = Extract<Command, {cmd: 'edit'}>;
+
+interface ProofEdits {
+  editId: number;
+  parId: number;
+  path: string;
+  deleting: boolean;
+  left: number;
+  right: number;
+}
+
+// A proof is typeset as one unit. Feeding it faster than it can finish invalidates
+// every in-flight result. Only pace small edits between known cursors in that proof.
+function keystroke(cmd: Command): cmd is Edit {
+  return cmd.cmd === 'edit' && cmd.end - cmd.start <= 4 && cmd.text.length <= 2 && !/[\r\n]/.test(cmd.text);
+}
+
+function includeEdit(proof: ProofEdits, edit: Edit): void {
+  // Offsets are sequential. An insertion at the left cursor also shifts the right one.
+  proof.left = Math.min(proof.left, edit.start);
+  proof.right = Math.max(proof.right, edit.end) + Buffer.byteLength(edit.text) - (edit.end - edit.start);
 }
 
 export class RtexProcess extends EventEmitter {
   private child: ChildProcessWithoutNullStreams | undefined;
   private pending: Pending[] = [];
+  private longProofs = new Set<number>();
+  private completedEdit = 0;
+  private proof?: ProofEdits;
+  private held: Edit[] = [];
+  private deadline?: ReturnType<typeof setTimeout>;
   private stderrTail: string[] = [];
   private stopping = false;
   private exited = false;
@@ -77,7 +107,19 @@ export class RtexProcess extends EventEmitter {
         reject(new Error('rtex is not running'));
         return;
       }
-      this.pending.push({ resolve, reject });
+      const edit = keystroke(cmd) ? cmd : undefined;
+      this.pending.push({ edit, resolve, reject });
+      const proof = this.proof;
+      if (proof && edit && proof.path === edit.path && proof.deleting === !edit.text &&
+          edit.start <= proof.right && (edit.start >= proof.left || (proof.deleting && edit.end === proof.left))) {
+        this.held.push(edit);
+        includeEdit(proof, edit);
+        // A large proof can take several hundred ms under load. Bound the wait
+        // from the first queued key in case the engine never publishes a result.
+        this.deadline ??= setTimeout(() => this.flushProof(), 1000);
+        return;
+      }
+      this.flushProof();
       this.write(cmd);
     });
   }
@@ -104,9 +146,20 @@ export class RtexProcess extends EventEmitter {
         clearTimeout(timer);
         resolve();
       });
+      this.flushProof();
       this.write({ cmd: 'quit' });
       child.stdin.end();
     });
+  }
+
+  private flushProof(): void {
+    this.proof = undefined;
+    if (!this.held.length) return;
+    clearTimeout(this.deadline);
+    this.deadline = undefined;
+    // Keep byte offsets, edit IDs and replies in their original FIFO order.
+    for (const cmd of this.held) this.write(cmd);
+    this.held.length = 0;
   }
 
   private write(cmd: Command): void {
@@ -127,16 +180,48 @@ export class RtexProcess extends EventEmitter {
       return;
     }
     if (typeof msg.event === 'string') {
-      this.emit('event', msg as unknown as RtexEvent);
+      const ev = msg as unknown as RtexEvent;
+      if (ev.event === 'LayoutUpdate' || ev.event === 'EngineState') {
+        this.flushProof();
+        // A failed pass leaves the previous layout in use. Ready may arrive after it.
+        if (ev.event === 'LayoutUpdate' && ev.compile.state !== 'Failed') {
+          this.longProofs.clear();
+          for (const p of ev.placements) {
+            if (p.kind === 'env:proof' && p.fragments.length > 1) this.longProofs.add(p.par_id);
+          }
+        }
+      } else if (ev.event === 'ParagraphUpdate' || ev.event === 'BackgroundScheduled') {
+        // An event can precede the edit reply on stdout.
+        this.completedEdit = Math.max(this.completedEdit, ev.edit_id);
+        if (this.proof?.editId === ev.edit_id) this.flushProof();
+      }
+      this.emit('event', ev);
     } else if (typeof msg.reply === 'string') {
       const p = this.pending.shift();
-      p?.resolve(msg as unknown as Reply);
+      const reply = msg as unknown as Reply;
+      if (p?.edit && !this.stopping && reply.reply === 'edit') {
+        const {edit_id, outcome, routed} = reply.result;
+        if (routed === 'fast' && edit_id > this.completedEdit && outcome.touched.length === 1 &&
+            !outcome.removed.length && !outcome.added.length && this.longProofs.has(outcome.touched[0])) {
+          const parId = outcome.touched[0], { path, start, text } = p.edit;
+          const proof = p.prior?.parId === parId && p.prior.path === path && p.prior.deleting === !text
+            ? p.prior : { editId: edit_id, parId, path, deleting: !text, left: start, right: start };
+          includeEdit(proof, p.edit);
+          proof.editId = edit_id;
+          if (this.pending.length) this.pending[0].prior = proof;
+          else this.proof = proof;
+        }
+      }
+      p?.resolve(reply);
     }
   }
 
   private finish(info: { code: number | null; signal: NodeJS.Signals | null; error?: NodeJS.ErrnoException }): void {
     if (this.exited) return;
     this.exited = true;
+    clearTimeout(this.deadline);
+    this.deadline = undefined;
+    this.held.length = 0;
     const err = new Error('rtex exited');
     for (const p of this.pending.splice(0)) p.reject(err);
     const exit: ExitInfo = { ...info, stderrTail: [...this.stderrTail], requested: this.stopping };

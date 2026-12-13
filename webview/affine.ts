@@ -1,4 +1,4 @@
-import type { Item } from '../src/protocol';
+import type { DisplayList, Item } from '../src/protocol';
 
 /** Affine map [a, b, c, d, e, f]: x' = a·x + c·y + e, y' = b·x + d·y + f. */
 export type Mat = [number, number, number, number, number, number];
@@ -17,6 +17,40 @@ export function mul(m: Mat, n: Mat): Mat {
 
 export function transformPoint(m: Mat, x: number, y: number): { x: number; y: number } {
   return { x: m[0] * x + m[2] * y + m[4], y: m[1] * x + m[3] * y + m[5] };
+}
+
+export function inversePoint(m: Mat, x: number, y: number): { x: number; y: number } | undefined {
+  const [a, b, c, d, e, f] = m;
+  const det = a * d - b * c;
+  if (!det || !Number.isFinite(det)) return;
+  x -= e;
+  y -= f;
+  return { x: (d * x - c * y) / det, y: (a * y - b * x) / det };
+}
+
+export function rotatedViewport(m?: Mat): Mat | undefined {
+  return m && (m[1] || m[2] || m[0] < 0 || m[3] < 0) ? m : undefined;
+}
+
+/** pdflscape wraps the body in a quarter turn in addition to PDF /Rotate.
+ * The capture groups both save and restore outside the rows they surround. */
+export function pdfRowTransform(dl: DisplayList, viewport?: Mat): Mat | undefined {
+  if (!viewport || !(dl.flags as { page_rotate?: number })?.page_rotate) return viewport;
+  for (const op of dl.other ?? []) {
+    if (op[0] !== 'M' || op[1] !== 'set') continue;
+    const [, , x, y] = op;
+    if (typeof x !== 'number' || typeof y !== 'number' ||
+        x < (dl.page_width ?? dl.width) / 2 || y < (dl.page_height ?? dl.height) / 2) continue;
+    const state = new TransformState();
+    state.apply(op);
+    const [a, b, c, d] = state.matrix;
+    // Body rows start at the box's lower-right pivot, plus any paragraph/list indent.
+    if (a === 0 && b === -1 && c === 1 && d === 0 &&
+        dl.lines.some(row => row.x >= x && row.y <= y)) {
+      return mul(viewport, state.matrix);
+    }
+  }
+  return viewport;
 }
 
 /** The same PDF graphics state for painted ink and its navigation metadata. */

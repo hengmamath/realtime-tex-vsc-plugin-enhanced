@@ -36,6 +36,7 @@ export function explainReasons(reasons: readonly string[]): string {
   // probe mode: the part was compared with the last full compile and did not match (or could not be)
   if (/unverified:/.test(r)) return 'this part did not match the last full compile when typeset live, so it waits for the full compile';
   if (/layout snapshot hung or crashed/i.test(r)) return 'the saved layout stopped the live engine during verification, so this part waits for a fresh full compile';
+  if (/corrected paragraph allows one more live retry/i.test(r)) return 'this part can retry live editing after a successful full compile of the corrected paragraph';
   if (/recovery attempts are exhausted/i.test(r)) return 'this part reached the automatic recovery limit, so it waits for the full compile until the preamble changes';
   if (/this version hung or crashed/i.test(r)) return 'this version stopped the live engine once, so it waits for the full compile; editing the paragraph allows a limited retry';
   // Retain the explanation of older engine diagnostics during migration.

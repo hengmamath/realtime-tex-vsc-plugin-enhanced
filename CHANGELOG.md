@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.23
+
+- Resolve alternate capitalizations of a source file to the same editor buffer on case-insensitive volumes.
+- Capture tracked TeX text when export is requested. Publish completed PDFs atomically and preserve the previous file on compilation errors.
+- Refresh references and link targets after moving labels between rows or list items and after moving equation numbering controls.
+- Avoid recompiling unrelated drafts for standalone papers using bm or cleveref. Keep multi-cursor typing live in long proofs.
+- Align reference links and reverse source navigation with rotated PDF pages, including pdflscape. Preserve forward history on no-op page jumps.
+- Support explicit shared TeX chapters one directory above the main file without mirroring the parent directory.
+- Bundle the matching live.29 engine and runtime.
+
+## 0.1.22
+
+- Sync unsaved subfiles before preview and PDF export when document classes, packages or indirect input commands can load them.
+- Allow a live typeset of a multi-page proof to finish during continuous typing. Forward queued edits in order on completion, after a bounded wait or immediately before export and navigation.
+- Clear obsolete reference and citation numbers from live previews when labels are removed or renamed, including the last label. Update the bundled engine and matching runtime to live.28.
+- Keep the latest valid paragraph visible while a replacement waits for fonts.
+
+## 0.1.21
+
+- Allow a guarded live retry after a successful full compile of a corrected paragraph, even after three previous failures.
+- Keep independent prose live while ordinary references settle. Coalesce background corrections on slow documents while retaining the existing maximum wait.
+- Ignore unrelated TeX buffers when the main file is self-contained. Restore project tracking when a possible input appears.
+- Send only changed paragraph positions to the preview when paragraph IDs and order are stable.
+
 ## 0.1.20
 
 - Restore live editing for a corrected paragraph or proof after a successful full compile. Units that still redefine a global command continue to use full compilation.

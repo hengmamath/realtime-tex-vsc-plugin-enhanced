@@ -39,6 +39,12 @@ Changed labels, citation keys, index entries, equation tags and counters request
 correction. Potentially dependent units wait for fresh context; the edited unit can still
 preview when its incoming context and placement are trusted.
 
+When a prose edit changes only simple reference keys (`\ref`, `\eqref`, `\pageref`),
+other independent paragraphs can use the existing references until the full pass updates
+numbering. Numbered environments and label definitions still wait. If live text is already
+visible, layout corrections on slow documents wait for up to 800 ms of quiet, with the
+same overall two-second limit. Manual recompile remains immediate.
+
 ## Updates after the background pass
 
 | You edit | Why it waits |
@@ -53,7 +59,7 @@ preview when its incoming context and placement are trusted.
 | Paragraphs inside `tcolorbox`, text printed from Lua (`\directlua`, `luacode`) | rtex cannot attribute those lines to a source span. |
 | Text whose output depends on state built up earlier in the document that rtex does not restore | The probe sees the difference, and the unit waits for the pass. |
 | A unit whose local work repeatedly offers no latency benefit | The 50 ms target is soft. Three consecutive clean observations with no benefit over observed full cost, or blocking other edits, defer it. After a one-second cooldown, one idle recovery trial can restore live work; an unrelated layout does not reset deferral. |
-| A unit that hung or crashed the live engine | The same failed content stays on the background path. Changed content can retry on a fresh server after a one-second cooldown, with a limit of three live/probe failures per paragraph and preamble. Successful edits do not reset the limit. Editing the preamble resets that budget. |
+| A unit that hung or crashed the live engine | Failed content stays on the background path. After three failures, a successful full compile of the corrected unit allows a live retry. If that trial fails or the unit reaches 32 failures, it waits for a preamble change or an engine restart. |
 
 **TikZ, pgfplots and other drawings** are typeset live when verified and useful, but the
 display list cannot describe vector paths. Pages that contain them are drawn from the PDF of the

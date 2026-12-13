@@ -151,6 +151,56 @@ async function start(h: ReturnType<typeof harness>, pages = [page(1, 'base')], p
   await until(() => h.layouts().length === 1, 'initial background must be delivered');
 }
 
+test('long layouts send only placements changed since the last displayed background', async () => {
+  const h = harness();
+  const pages = Array.from({ length: 100 }, (_, i) => page(i + 1, 'base'));
+  const positions = pages.flatMap(({ page }) => placements().map(p => ({
+    ...p, par_id: (page - 1) * 2 + p.par_id, fragments: p.fragments.map(f => ({ ...f, page })),
+  })));
+  await start(h, pages, positions);
+  assert.equal(h.layouts()[0].placements.length, positions.length);
+  const live = paragraph(1, 5, 'live');
+  live.dl.lines[0].items.push(['D', 'name:equation.1', 10 * U, 7 * U]);
+  h.delivery.paragraph(live);
+  await until(() => h.view.overlays.has(1), 'the live equation must be visible');
+
+  const held = deferred<Uint8Array | null>();
+  h.pdfGates.set('layout-2.pdf', held);
+  const moved = structuredClone(positions);
+  moved[0].fragments = [fragment(1, 200)];
+  const options = { pagesTotal: pages.length, keepFromRevision: 5, placements: moved };
+  h.delivery.layout(layout(2, [page(1, 'moved', false, [200, 300])], options));
+  await until(() => h.reads.length === 1, 'the intermediate layout must be awaiting its PDF');
+  const latest = structuredClone(moved);
+  latest[199].fragments[0].approximate = true;
+  h.delivery.layout(layout(3, [], { ...options, placements: latest }));
+  await until(() => h.layouts().length === 2, 'the new layout must supersede the held PDF');
+  assert.deepEqual(h.layouts()[1].placements.map(p => p.par_id), [1, 200]);
+  assert.deepEqual([...h.view.placements.values()], latest.map(p => p.fragments));
+  assert.equal(findDestination(h.view, 'name:equation.1')?.y, 200 * U);
+  assert.deepEqual([...h.view.hiddenLines(1)], [0]);
+  held.resolve(null);
+
+  h.delivery.layout(layout(4, [], { pagesTotal: pages.length, placements: structuredClone(latest) }));
+  await until(() => h.layouts().length === 3, 'convergence must still remove live overlays');
+  assert.equal(h.layouts()[2].placements.length, 0);
+  assert.equal(h.view.overlays.size, 0);
+  assert.deepEqual([...h.view.placements.values()], latest.map(p => p.fragments));
+  h.delivery.dispose();
+});
+
+test('structural layout changes preserve placement order and remove obsolete IDs', async () => {
+  const h = harness();
+  await start(h);
+  for (const next of [placements().reverse(), placements().slice(0, 1), placements(), []]) {
+    const version = h.layouts().length + 1;
+    h.delivery.layout(layout(version, [], { placements: next }));
+    await until(() => h.layouts().length === version, 'structural update must arrive');
+    assert.deepEqual([...h.view.placements.keys()], next.map(p => p.par_id));
+  }
+  h.delivery.dispose();
+});
+
 test('latest same-paragraph text bypasses an obsolete held font preparation', async () => {
   const h = harness();
   await start(h);
@@ -196,8 +246,10 @@ test('compatible live text bypasses a PDF read while incremental layout deltas a
   await start(h, [page(1, 'page-1-v1'), page(2, 'page-2-v1')]);
   const oldPdf = deferred<Uint8Array | null>();
   h.pdfGates.set('held-v2.pdf', oldPdf);
+  const pending = placements();
+  pending[0].fragments[0].approximate = true; // The row coordinates are still compatible.
   h.delivery.layout(layout(2, [page(1, 'page-1-v2', false)], {
-    pagesTotal: 2, keepFromRevision: 2, pdfPath: 'held-v2.pdf',
+    pagesTotal: 2, placements: pending, keepFromRevision: 2, pdfPath: 'held-v2.pdf',
   }));
   await until(() => h.reads.some(r => r.file === 'held-v2.pdf'), 'old PDF read must actually be in flight');
   h.delivery.paragraph(paragraph(1, 3, 'live-over-old-base'));
@@ -362,6 +414,7 @@ test('session reset cancels old resources and PDFs even if their reads finish la
   h.delivery.layout(layout(1, [page(1, 'new-document-base')]));
   h.delivery.paragraph(paragraph(1, 1, 'new-document-text'));
   await until(() => h.view.overlays.get(1)?.revision === 1, 'new session revisions can start again at one');
+  assert.deepEqual([...h.view.placements.keys()], [1, 2], 'the new session must receive a complete placement map');
   assert.ok(h.reads[0].signal.aborted);
   const count = h.messages.length;
   font.resolve(false);
@@ -463,6 +516,52 @@ test('live fragments on a future page wait until that page exists in the display
   assert.equal(h.view.overlays.get(77)!.fragments[0].page, 2);
   assert.equal(h.view.pagesTotal, 2);
   h.delivery.dispose();
+});
+
+test('a stale layout keeps the last visible edit while the next edit waits for a font', async () => {
+  const h = harness();
+  await start(h);
+  h.delivery.paragraph(paragraph(1, 2, 'AB'));
+  await until(() => h.view.overlays.get(1)?.revision === 2, 'the first edit must be visible');
+  const font = deferred<boolean>();
+  h.resourceGates.set('ABC', font);
+  h.delivery.paragraph(paragraph(1, 3, 'ABC'));
+  await until(() => h.started.includes('ABC'), 'the next edit must be waiting for its font');
+
+  h.delivery.layout(layout(2, [], { keepFromRevision: 2 }));
+  await until(() => h.layouts().length === 2, 'the stale layout must not wait for the new font');
+  assert.equal(h.view.overlays.get(1)?.revision, 2, 'the older background must not replace AB');
+  assert.deepEqual([...h.view.hiddenLines(1)], [0]);
+  h.delivery.layout(layout(3, [page(1, 'moved-base', true, [200, 300])], {
+    placements: placements(200), keepFromRevision: 2,
+  }));
+  await until(() => h.layouts().length === 3, 'a later stale layout can move the row');
+  assert.equal(h.view.overlays.get(1)?.fragments[0].baselines[0], 200 * U);
+  font.resolve(false);
+  await until(() => h.view.overlays.get(1)?.revision === 3, 'ABC must replace AB when ready');
+  assert.equal(h.view.overlays.get(1)?.fragments[0].baselines[0], 200 * U);
+  assert.deepEqual(h.paragraphs().map(p => marker(p.dl)), ['AB', 'ABC']);
+  h.delivery.dispose();
+});
+
+test('an older two-line edit cannot overlap the next row when a new background closes the gap', async () => {
+  const h = harness();
+  await start(h);
+  const two = paragraph(1, 2, 'two lines');
+  two.dl = displayList('two lines', [7, 19]);
+  two.fragments = [{ ...fragment(1, 100), last_line: 2, xs: [10 * U, 10 * U], baselines: [100 * U, 112 * U] }];
+  h.delivery.paragraph(two);
+  await until(() => h.view.overlays.has(1), 'both lines should be visible on the first background');
+  const font = deferred<boolean>();
+  h.resourceGates.set('one line', font);
+  h.delivery.paragraph(paragraph(1, 3, 'one line'));
+  h.delivery.layout(layout(2, [page(1, 'closing gap', true, [100, 112])], {
+    placements: placements(100, 112), keepFromRevision: 2,
+  }));
+  await until(() => h.layouts().length === 2, 'the new layout should arrive');
+  assert.equal(h.view.overlays.has(1), false, 'an extra line would paint over the next paragraph');
+  font.resolve(false);
+  await until(() => h.view.overlays.get(1)?.revision === 3, 'the replacement still arrives');
 });
 
 test('a newer compiled base never inherits an obsolete shown revision while its replacement loads', async () => {

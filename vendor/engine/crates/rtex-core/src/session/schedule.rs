@@ -40,6 +40,8 @@ pub struct PassWish {
     /// A pass is needed (boundaries changed, rows or counters moved, a span refused for good,
     /// a demotion, a stale layout): since when.
     needed: Option<Instant>,
+    /// Extra quiet time only while all pending requests already have live ink.
+    correction_delay: Duration,
     /// Without waiting: the host asked (`request_layout`), or no layout exists yet.
     now: bool,
     /// Spans refused only for an unfinished structure (or with a live TeX error).
@@ -67,7 +69,17 @@ pub struct PassWish {
 
 impl PassWish {
     pub fn need(&mut self, at: Instant) {
+        self.correction_delay = Duration::ZERO;
         self.needed.get_or_insert(at);
+        self.last_request = Some(at);
+    }
+
+    pub fn correct(&mut self, at: Instant, cost: Duration) {
+        if self.needed.is_none() {
+            self.needed = Some(at);
+            // Absorb short pauses on slow documents, still bounded by max_wait.
+            self.correction_delay = (cost / 3).min(Duration::from_millis(800));
+        }
         self.last_request = Some(at);
     }
 
@@ -178,7 +190,7 @@ impl PassWish {
                     .unwrap_or(since);
                 // what a pass would compile now still has a structure being typed: wait for it
                 // to settle too, never past the needed pass's own bound
-                let quiet = (last + t.debounce).max(unfinished.unwrap_or(now));
+                let quiet = (last + t.debounce.max(self.correction_delay)).max(unfinished.unwrap_or(now));
                 quiet.min(since + t.max_wait)
             }
             (None, Some(at)) => at,

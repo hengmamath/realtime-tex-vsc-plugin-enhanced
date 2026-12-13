@@ -40,6 +40,8 @@ pub struct Edit {
 
 #[derive(Debug, Clone, Default)]
 pub struct FileBuf {
+    /// Other TeX spellings of this file verified by the filesystem.
+    pub(crate) aliases: Vec<String>,
     pub text: String,
     pub line_starts: Vec<usize>,
     pub spans: Vec<Span>,
@@ -51,6 +53,20 @@ pub struct FileBuf {
     /// it opened nothing: a window cannot tell whether an `\end` typed later closes it, so
     /// edits re-segment the whole file until it is closed.
     unclosed_begin: bool,
+}
+
+/// Resolve case only when the filesystem confirms it. Never fold two distinct files
+/// on a case-sensitive volume, or redirect a symlink to a different relative path.
+pub(crate) fn disk_key(root: &std::path::Path, rel: &str) -> String {
+    if let Ok(path) = crate::paths::canonical(&root.join(rel)) {
+        if let Ok(relative) = path.strip_prefix(root) {
+            let name = crate::paths::tex(relative);
+            if name == rel || name.to_lowercase() == rel.to_lowercase() {
+                return name;
+            }
+        }
+    }
+    rel.to_string()
 }
 
 /// Block environments after whose `\end` a span ends (the capture closes the unit there); the
@@ -839,6 +855,12 @@ pub struct EditOutcome {
 }
 
 impl FileBuf {
+    pub(crate) fn remember_name(&mut self, key: &str, spelling: &str) {
+        if spelling != key && !self.aliases.iter().any(|a| a == spelling) {
+            self.aliases.push(spelling.to_owned());
+        }
+    }
+
     pub fn new(text: &str, ids: &mut IdAllocator, rev: Revision) -> FileBuf {
         Self::with_block_envs(text, ids, rev, Vec::new())
     }
@@ -850,6 +872,7 @@ impl FileBuf {
         extra_block_envs: Vec<String>,
     ) -> FileBuf {
         let mut fb = FileBuf {
+            aliases: Vec::new(),
             text: text.to_string(),
             line_starts: compute_line_starts(text),
             spans: Vec::new(),

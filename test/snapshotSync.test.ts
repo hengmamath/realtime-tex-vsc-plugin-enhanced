@@ -47,6 +47,34 @@ async function exportPdf(fixture: Fixture, name: string) {
   return event;
 }
 
+test('queued exports freeze all editor buffers at request time', {
+  skip: realEngineUnavailable, timeout: 120000,
+}, async () => {
+  const fixture = await realEngineFixture({ source: String.raw`\documentclass{article}
+\begin{document}
+Alpha. \input{chapter}
+\end{document}
+` });
+  try {
+    await fs.writeFile(path.join(fixture.temporary, 'project', 'chapter.tex'), 'Initial.');
+    await fixture.start();
+    const busy = exportPdf(fixture, 'first.pdf');
+    const queued = exportPdf(fixture, 'second.pdf');
+    const at = fixture.source.indexOf('Alpha');
+    await fixture.edit(at, at + 5, 'Later');
+    await fixture.engine.request({ cmd: 'set_document', path: 'chapter.tex', text: 'Updated.' });
+    const [first, second] = await Promise.all([busy, queued]);
+    assert.equal(first.status.state, 'Ok');
+    assert.equal(second.status.state, 'Ok');
+    const snapshot = (name: string) => fs.readFile(path.join(fixture.build, 'export-src', name), 'utf8');
+    assert.match(await snapshot('main.tex'), /Alpha/);
+    assert.equal(await snapshot('chapter.tex'), 'Initial.');
+    assert.equal((await exportPdf(fixture, 'latest.pdf')).status.state, 'Ok');
+    assert.match(await snapshot('main.tex'), /Later/);
+    assert.equal(await snapshot('chapter.tex'), 'Updated.');
+  } finally { await fixture.close(); }
+});
+
 test('an aborted export cannot replace a valid PDF with an unreadable partial file', {
   skip: realEngineUnavailable, timeout: 120000,
 }, async () => {
@@ -72,6 +100,10 @@ Last page.
     assert.deepEqual(await fs.readFile(good.path!), saved, 'a failed export preserves the last valid file');
 
     await fixture.edit(end, end + missing.length, '\\undefinedqacommand\n');
+    const protectedExport = await exportPdf(fixture, 'result.pdf');
+    assert.equal(protectedExport.status.state, 'CompiledWithErrors');
+    assert.equal(protectedExport.path, null);
+    assert.deepEqual(await fs.readFile(good.path!), saved);
     const recoverable = await exportPdf(fixture, 'recoverable.pdf');
     assert.equal(recoverable.status.state, 'CompiledWithErrors', 'readable PDFs with nonfatal TeX errors remain available with warnings');
     assert.ok(recoverable.path);

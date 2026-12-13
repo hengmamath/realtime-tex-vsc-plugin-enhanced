@@ -2,7 +2,7 @@
 import type { DisplayList, Item, Line } from '../src/protocol';
 import { SP_PER_PT } from '../src/protocol';
 import type { OverlayRow, PreviewModel, Rect } from './model';
-import { type Mat, mul, transformPoint, TransformState } from './affine';
+import { type Mat, mul, pdfRowTransform, transformPoint, TransformState } from './affine';
 
 export interface LinkRect extends Rect { target: string }
 export interface Destination {
@@ -127,6 +127,7 @@ export function pageNavigation(model: PreviewModel, page: number, pdfTransform?:
     if (near && hidden.has(pu.dl.lines.indexOf(owner))) continue;
     append([item], near ? owner : undefined, 0, 0, false, background);
   }
+  pdfTransform = pdfRowTransform(pu.dl, pdfTransform);
   pu.dl.lines.forEach((line, i) => { if (!hidden.has(i)) append(line.items, line, 0, 0, false, background); });
   for (const { overlay, rows } of overlays) {
     const live = new TransformState();

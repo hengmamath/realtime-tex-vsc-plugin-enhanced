@@ -1,6 +1,6 @@
 // Selectable text follows the captured glyphs in the same page and live rows as the canvas.
 import { SP_PER_PT, type DisplayList, type FontDesc, type Item, type Line } from '../src/protocol';
-import { TransformState } from './affine';
+import { type Mat, pdfRowTransform, transformPoint, TransformState } from './affine';
 import { rowBands } from './links';
 import type { OverlayRow, PageOverlay } from './model';
 
@@ -11,6 +11,7 @@ interface Word {
   w: number;
   size: number;
   eol?: boolean;
+  transform?: Mat;
 }
 
 const ligatures = ['ff', 'fi', 'fl', 'ffi', 'ffl', 'st', 'st'];
@@ -152,9 +153,13 @@ function textRows(dl: DisplayList, rows: readonly OverlayRow[], masks: Bands = [
 
 /** Replace each captured unit in reading order, including when its column starts higher on the page. */
 export function pageWords(dl: DisplayList, lines: readonly Line[], overlays: readonly PageOverlay[],
-  replacedIndex: (parId: number) => number | undefined = () => undefined): Word[] {
+  replacedIndex: (parId: number) => number | undefined = () => undefined, viewport?: Mat): Word[] {
   const masks = overlays.flatMap(({ rows }) => rowBands(rows));
   const page = textRows(dl, lines.map(line => ({ line, dx: 0, dy: 0 })), masks);
+  if (viewport) {
+    const rows = pdfRowTransform(dl, viewport);
+    for (const { line, words } of page) for (const word of words) word.transform = line ? rows : viewport;
+  }
   if (!overlays.length && page.every(row => row.line)) return page.flatMap(row => row.words);
   const indices = new Map(dl.lines.map((line, i) => [line, i]));
   const captured = page.flatMap(row => row.line ? [{ ...row, index: indices.get(row.line)! }] : []);
@@ -176,7 +181,8 @@ export function renderTextLayer(layer: HTMLElement, words: readonly Word[], scal
   const old = displayed.get(layer);
   if (old?.scale === scale && old.words.length === words.length && words.every((w, i) => {
     const p = old.words[i];
-    return w.text === p.text && w.x === p.x && w.y === p.y && w.w === p.w && w.size === p.size && w.eol === p.eol;
+    return w.text === p.text && w.x === p.x && w.y === p.y && w.w === p.w && w.size === p.size &&
+      w.eol === p.eol && w.transform === p.transform;
   })) return;
   measure ??= document.createElement('canvas').getContext('2d');
   const content = document.createDocumentFragment();
@@ -184,14 +190,20 @@ export function renderTextLayer(layer: HTMLElement, words: readonly Word[], scal
     const span = document.createElement('span');
     const px = word.size * scale;
     span.textContent = word.text;
-    span.style.left = `${word.x * scale}px`;
-    span.style.top = `${(word.y - word.size * 0.8) * scale}px`;
+    let x = word.x, y = word.y - word.size * 0.8, transform = '';
+    if (word.transform) {
+      ({ x, y } = transformPoint(word.transform, x, y));
+      transform = `matrix(${word.transform.slice(0, 4).join(',')},0,0) `;
+    }
+    span.style.left = `${x * scale}px`;
+    span.style.top = `${y * scale}px`;
     span.style.fontSize = `${px}px`;
     if (measure && word.w > 0) {
       measure.font = `${px}px serif`;
       const width = measure.measureText(word.text.trimEnd()).width;
-      if (width > 0) span.style.transform = `scaleX(${word.w * scale / width})`;
+      if (width > 0) transform += `scaleX(${word.w * scale / width})`;
     }
+    if (transform) span.style.transform = transform;
     content.append(span);
     if (word.eol) content.append('\n');
   }

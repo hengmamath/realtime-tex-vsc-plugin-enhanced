@@ -1932,20 +1932,52 @@ pub fn semantic_keys_changed(before: &str, after: &str) -> bool {
 
 /// Use the active preamble facts so known wrappers do not become unknown side effects.
 pub fn semantic_keys_changed_with(before: &str, after: &str, policy: &Policy) -> bool {
-    if before == after { return false; }
+    key_change(before, after, policy) != KeyChange::None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyChange { None, References, Global }
+
+fn is_reference((name, args): &(String, Vec<String>)) -> bool {
+    matches!(name.as_str(), "ref" | "pageref" | "eqref") && args.len() == 1
+        && !args[0].is_empty() && args[0].bytes().all(|c| c.is_ascii_alphanumeric() || b":_-./".contains(&c))
+}
+
+fn semantic_policy(policy: &Policy) -> Policy {
     // Only checked pure bodies can carry eligibility trust into semantic comparison.
     let mut semantic_policy = policy.clone();
     semantic_policy.trusted_macros.retain(|name| policy.semantic_pure_macros.contains(name));
     semantic_policy.trusted_math.retain(|name| policy.semantic_pure_macros.contains(name));
     semantic_policy.heading_macros.clear();
-    let ((_, old_reasons), old) = source_evidence(before, &semantic_policy, false);
-    let ((_, new_reasons), new) = source_evidence(after, &semantic_policy, false);
+    semantic_policy
+}
+
+/// Only prose without numbered environments, definitions or opaque macros can
+/// reuse the current aux state while a reference edit waits for showonlyrefs.
+pub(crate) fn independent_prose(text: &str, policy: &Policy) -> bool {
+    let (classification, evidence) = source_evidence(text, &semantic_policy(policy), false);
+    evidence.independent(text, &classification)
+}
+
+pub(crate) fn key_change(before: &str, after: &str, policy: &Policy) -> KeyChange {
+    if before == after { return KeyChange::None; }
+    let semantic_policy = semantic_policy(policy);
+    let (old_class, old) = source_evidence(before, &semantic_policy, false);
+    let (new_class, new) = source_evidence(after, &semantic_policy, false);
     // Literal math cannot hide a numbered environment or a command with external effects.
     let literal_math = !before.contains('\\') && !after.contains('\\');
-    old.keys != new.keys || ((old.uncertain || new.uncertain
-        || old_reasons.iter().chain(&new_reasons).any(|reason| reason.is_unfinished()
+    if (old.uncertain || new.uncertain
+        || old_class.1.iter().chain(&new_class.1).any(|reason| reason.is_unfinished()
             && !(literal_math && matches!(reason, Reason::IncompleteMath | Reason::UnbalancedMath))))
-        && strip_comments(before) != strip_comments(after))
+        && strip_comments(before) != strip_comments(after) {
+        return KeyChange::Global;
+    }
+    if old.keys == new.keys { return KeyChange::None; }
+    if old.independent(before, &old_class) && new.independent(after, &new_class) {
+        KeyChange::References
+    } else {
+        KeyChange::Global
+    }
 }
 
 /// Existing probe-verified vocabulary remains usable; only a new refusal needs a new probe.
@@ -1960,7 +1992,15 @@ pub fn new_unverified_vocabulary(before: &str, after: &str, policy: &Policy) -> 
 struct SemanticEvidence {
     keys: Vec<(String, Vec<String>)>,
     vocabulary: Vec<(String, Reason)>,
+    numbering: bool,
     uncertain: bool,
+}
+
+impl SemanticEvidence {
+    fn independent(&self, text: &str, (shape, reasons): &(UnitShape, Vec<Reason>)) -> bool {
+        matches!(shape, UnitShape::Par) && reasons.is_empty() && !self.uncertain && !self.numbering
+            && !text.contains(r"\begin") && self.keys.iter().all(is_reference)
+    }
 }
 
 /// Required braced arguments and optional brackets for keys or explicit page effects.
@@ -2042,6 +2082,7 @@ fn source_evidence(
         frame_checks: BTreeMap::new(),
         line_start: 0,
         semantic: SemanticEvidence::default(),
+        track_label_positions: text.contains(r"\label") || text.contains(r"\tag"),
         command: String::new(),
     };
     scan.hard_stops();
@@ -2179,6 +2220,7 @@ struct Scan<'a> {
     frame_checks: BTreeMap<usize, FrameChecks>,
     line_start: usize,
     semantic: SemanticEvidence,
+    track_label_positions: bool,
     command: String,
 }
 
@@ -2199,7 +2241,17 @@ enum MathArgument {
 
 impl<'a> Scan<'a> {
     fn record_semantic(&mut self, name: &str) {
-        let Some((nargs, optional)) = semantic_arguments(name) else { return; };
+        // Keep numbering boundaries in key order: the same label can acquire another number.
+        let (nargs, optional) = match name {
+            "item" if self.track_label_positions => (0, true),
+            "notag" | "nonumber" if self.track_label_positions => (0, false),
+            "\\" if self.track_label_positions && self.stack.last().and_then(|f| f.env.as_deref())
+                .is_some_and(|env| self.policy.is_display_env(env)) => (0, false),
+            _ => match semantic_arguments(name) {
+                Some(args) => args,
+                None => return,
+            },
+        };
         let mut at = self.i;
         let mut args = Vec::new();
         // Some control words have already consumed their star; others leave it here.
@@ -2565,6 +2617,10 @@ impl<'a> Scan<'a> {
         }
         self.command = name.clone();
         self.record_semantic(&name);
+        if matches!(name.as_str(), "footnote" | "footnotemark" | "footnotetext" | "marginpar"
+            | "alph" | "Alph" | "arabic" | "roman" | "Roman" | "fnsymbol") {
+            self.semantic.numbering = true;
+        }
         if name == "begin" {
             self.begin_environment(in_math);
             return true;
@@ -2638,6 +2694,9 @@ impl<'a> Scan<'a> {
             return;
         }
         if policy.is_display_env(&env) {
+            if self.track_label_positions {
+                self.semantic.keys.push((self.command.clone(), Vec::new()));
+            }
             if is_amsmath_display && !policy.amsmath {
                 self.push(Reason::NeedsPackage("amsmath".into()));
             }
@@ -3504,6 +3563,56 @@ mod tests {
         ] {
             assert_eq!(semantic_keys_changed(before, after), expected, "{before} -> {after}");
         }
+    }
+
+    #[test]
+    fn semantic_evidence_tracks_which_number_a_label_uses() {
+        let policy = Policy::from_preamble(r"\usepackage{amsmath}", &[], &[]);
+        for (before, after) in [
+            (r"\begin{align}a&=1\\b&=2\label{x}\end{align}",
+             r"\begin{align}a&=1\label{x}\\b&=2\end{align}"),
+            (r"\begin{align}a\notag\\b\label{x}\\c\end{align}",
+             r"\begin{align}a\\b\label{x}\\c\notag\end{align}"),
+            (r"\begin{gather}a\nonumber\\b\label{x}\\c\end{gather}",
+             r"\begin{gather}a\\b\label{x}\\c\nonumber\end{gather}"),
+            (r"\begin{enumerate}\item A\item B\label{x}\end{enumerate}",
+             r"\begin{enumerate}\item A\label{x}\item B\end{enumerate}"),
+            (r"\begin{equation}a\end{equation}\begin{equation}b\label{x}\end{equation}",
+             r"\begin{equation}a\label{x}\end{equation}\begin{equation}b\end{equation}"),
+        ] {
+            assert_eq!(key_change(before, after, &policy), KeyChange::Global, "{before}");
+        }
+        for (before, after) in [
+            ("Words", r"Words\begin{equation}x\end{equation}"),
+            (r"\begin{proof}\begin{align*}a\end{align*}\end{proof}",
+             r"\begin{proof}\begin{align*}a\\b\end{align*}\end{proof}"),
+            (r"\begin{align}a&=1\\b&=2\label{x}\end{align}",
+             r"\begin{align}a&=101\\b&=102\label{x}\end{align}"),
+            (r"\begin{enumerate}\item A\item B\label{x}\end{enumerate}",
+             r"\begin{enumerate}\item Alpha\item Beta\label{x}\end{enumerate}"),
+            (r"\begin{proof}A\label{x} B\end{proof}", r"\begin{proof}A\\\label{x} B\end{proof}"),
+            (r"\begin{equation}\begin{matrix}a\end{matrix}\label{x}\end{equation}",
+             r"\begin{equation}\begin{matrix}a\\b\end{matrix}\label{x}\end{equation}"),
+        ] {
+            assert_eq!(key_change(before, after, &policy), KeyChange::None, "{before}");
+        }
+    }
+
+    #[test]
+    fn reference_exceptions_require_literal_keys_and_independent_prose() {
+        let policy = Policy::from_preamble(r"\usepackage{mathtools}", &[], &[]);
+        for command in [r"\ref{x}", r"\eqref{eq:1}", r"\pageref{sec-a}"] {
+            assert_eq!(key_change("Text", command, &policy), KeyChange::References);
+            assert_eq!(key_change(command, "Text", &policy), KeyChange::References);
+        }
+        for command in [r"\label{x}", r"\cite{x}", r"\eqref{", r"\ref{\jobname}",
+            r"\ref{x}\label{y}", r"\ref{x}\stepcounter{equation}", r"\ref{x}\unknown",
+            r"\ref{x}\footnote{note}", r"\ref{x}\arabic{equation}",
+            r"\eqref{x}\begin{equation}z\end{equation}"] {
+            assert_eq!(key_change("Text", command, &policy), KeyChange::Global, "{command}");
+            assert!(!independent_prose(command, &policy), "{command}");
+        }
+        assert!(independent_prose(r"An estimate for $a+b$ in Lemma~\ref{lm1}.", &policy));
     }
 
     #[test]

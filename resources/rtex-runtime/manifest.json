@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "platform": "darwin-arm64",
-  "version": "0.0.5+live.26",
+  "version": "0.0.5+live.29",
   "sourceCommit": "e0ad11765ec016846b6e07619081f0528621636b",
   "engine": {
     "relativePath": "../rtex-engine/darwin-arm64/rtex",
-    "sha256": "6679ccec7ad9575e2734036e447bca66224243e1d63764fd49ae3877841fd0a9"
+    "sha256": "833aaa0ee14066c6ff67f311b04ab69ca6f387146070f0091f3b863664e3554b"
   },
   "texFiles": {
     "latex/rtex-capture.sty": "30df3d447747d47f54c1eaf0bf8a6b07848b61fd7966543acfcd85ab01a19a03",
@@ -18,6 +18,6 @@
     "rtex-json.lua": "dabf611703e4242f7f63572cd3f8e164c66cf6c08e340c1c63f3d135097dce24",
     "rtex-math-source.lua": "f2a4fcd826576b51ebd18b702723b90c3d7622c5454001fcc917db94f2f9f16a",
     "rtex-pic.lua": "5b19a36a0dd9b43f8042f4450a05f707e560bbcf1e5cea41aa3d1b63c90102e7",
-    "rtex-serve.lua": "284e6c459fe32ea0ca431137327abb65f4635ac429632b7b5f7aa1e0b8e7dc1f"
+    "rtex-serve.lua": "c82371f060a0b9b6779ce4cd39b19cde94a2b3ac079bb610bafa71210860153f"
   }
 }

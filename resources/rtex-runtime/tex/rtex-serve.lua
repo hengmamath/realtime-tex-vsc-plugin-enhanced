@@ -762,10 +762,8 @@ function S.stats()
         cs_count = status.cs_count, buf_size = status.buf_size }
 end
 
--- Auxiliary mathtools \showonlyrefs markers describe the latest background pass.
--- Unlike ordinary \r@ / \b@ values, an absent marker must become undefined again:
--- retaining it would keep printing an equation number after its last reference was removed.
-local mathtools_markers = {}
+-- Each aux snapshot replaces the previous one. Only clear names we installed.
+local aux_labels = {}
 
 function S.dispatch(req)
   if trace_file and req.op ~= "compile" then trace("op " .. tostring(req.op) .. " id " .. tostring(req.id)) end
@@ -777,16 +775,16 @@ function S.dispatch(req)
   elseif req.op == "labels" then
     -- \newlabel / \bibcite definitions and mathtools reference markers from the last aux.
     local n = 0
-    local markers = {}
+    local labels = {}
     for _, kv in ipairs(req.labels or {}) do
       token.set_macro(kv[1], kv[2], "global")
-      if kv[1]:sub(1, 5) == "MT_r_" then markers[kv[1]] = true end
+      labels[kv[1]] = true
       n = n + 1
     end
     local unset = {}
     local undefined
-    for name in pairs(mathtools_markers) do
-      if not markers[name] then
+    for name in pairs(aux_labels) do
+      if not labels[name] then
         if not undefined then
           -- Tokens avoid interpreting aux label names as TeX source. Find a truly
           -- undefined token even if the document happens to define our private name.
@@ -803,10 +801,10 @@ function S.dispatch(req)
         unset[#unset + 1] = undefined
       end
     end
-    mathtools_markers = markers
     -- S.step returns to TeX between requests, so these assignments execute before
-    -- the next compile. An empty macro would still count as a present marker.
+    -- the next compile. Empty macros would still count as defined references.
     if #unset > 0 then token.put_next(unset) end
+    aux_labels = labels
     send{ op = "ok", id = n }
   elseif req.op == "ping" then
     send{ op = "pong" }

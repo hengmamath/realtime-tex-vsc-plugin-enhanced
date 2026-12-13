@@ -26,6 +26,8 @@ export type HostToWebview =
       pages: PageUpdate[];
       pagesTotal: number;
       placements: Placement[];
+      /** Only changed entries when the ordered paragraph IDs are unchanged. */
+      placementDelta?: boolean;
       keepFromRevision: number | null;
       /** Remove obsolete overlays together with their replacement background. */
       dropOverlayIds?: number[];

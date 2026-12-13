@@ -202,7 +202,7 @@ fn take_ready_request(
                     continue;
                 }
                 let semantic_stale = s.semantic_change.lock().as_ref().is_some_and(|change|
-                    change.revision > layout.snapshot_revision && change.origin != id);
+                    change.invalidates(layout.snapshot_revision, req));
                 if req.versions.context_revision != layout.context_revision
                     || req.versions.layout_version != layout.layout_version || semantic_stale
                     || live.get(id).is_some_and(|u| u.leak.is_some()) {
@@ -594,7 +594,7 @@ impl EngineLoop {
             let layout = s.layout.lock();
             (layout.labels.clone(), layout.labels_hash)
         };
-        if labels_hash == self.labels_sent || labels.is_empty() {
+        if labels_hash == self.labels_sent {
             return true;
         }
         let mut link = s.link.lock();
@@ -1236,7 +1236,7 @@ pub(super) fn handle_result(
         req.versions.context_revision == layout.context_revision
             && req.versions.layout_version == layout.layout_version
             && !s.semantic_change.lock().as_ref().is_some_and(|change|
-                change.revision > layout.snapshot_revision && change.origin != req.par_id)
+                change.invalidates(layout.snapshot_revision, &req))
     };
     if !context_current {
         match refresh_request(s, &req) {
@@ -1482,8 +1482,10 @@ pub(super) fn handle_result(
         // keystroke, until a layout is installed again
         std::mem::take(&mut layout.unsettled_any) || layout.unsettled.contains(&req.par_id)
     };
-    if stale || counters_changed || !reasons.is_empty() || corrects_layout {
+    if counters_changed || !reasons.is_empty() || corrects_layout {
         s.need_pass();
+    } else if stale {
+        s.need_correction();
     }
     s.events
         .send(Event::ParagraphUpdate {
@@ -1608,6 +1610,34 @@ mod tests {
             pic_scan: Mutex::new(None),
         };
         (shared, rx, id)
+    }
+
+    #[test]
+    fn input_case_aliases_share_only_the_same_disk_file() {
+        let root = std::env::temp_dir().join(format!("rtex-case-input-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("parts")).unwrap();
+        let root = crate::paths::canonical(&root).unwrap();
+        let actual = "parts/Unit.tex";
+        let input = "parts/unit.tex";
+        std::fs::write(root.join(actual), "Disk.").unwrap();
+        let same = root.join(input).exists();
+        if !same { std::fs::write(root.join(input), "Separate.").unwrap(); }
+        let (mut s, rx, _) = fixture();
+        s.cfg.project_root = root.clone();
+        let session = Session { shared: Arc::new(s), events: rx,
+            requeued: Mutex::new(Default::default()), threads: vec![] };
+        session.set_document("main.tex", "\\begin{document}\n\\input{parts/unit}\n\\end{document}").unwrap();
+        session.set_document(actual, "Draft.").unwrap();
+        session.apply_edit(actual, Edit { start_byte: 5, end_byte: 5, text: "s".into() }).unwrap();
+        let expected = if same { "Drafts." } else { "Separate." };
+        assert_eq!(session.document_text(input).as_deref(), Some(expected));
+        let (texts, spans, _) = snapshot(&session.shared);
+        assert_eq!(texts[actual], "Drafts.");
+        assert_eq!(texts[input], expected);
+        assert_eq!(spans.iter().filter(|s| s.file == input).count(), usize::from(!same));
+        session.set_document("main.tex", "\\input{parts/unit}\n\\begin{document}\nBody.\\end{document}").unwrap();
+        assert_eq!(session.set_document(actual, "More.").unwrap().outcome.preamble_changed, same);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2611,6 +2641,43 @@ mod tests {
     }
 
     #[test]
+    fn an_intervening_snapshot_invalidates_a_reference_exception() {
+        let (s, _, id) = fixture();
+        let mut req = request(&s, id);
+        req.versions.source_revision = 4;
+        s.layout.lock().snapshot_revision = 1;
+        s.record_change(3, ParaId(99), false, Some(1));
+        let change = s.semantic_change.lock().unwrap();
+        assert!(!change.invalidates(1, &req));
+        assert!(change.invalidates(2, &req));
+        assert!(!change.invalidates(3, &req));
+    }
+
+    #[test]
+    fn slow_live_corrections_coalesce_but_refused_edits_keep_the_default_delay() {
+        let (s, _, _) = fixture();
+        let timing = s.pass_timing();
+        s.full_cost.lock().record(Duration::from_secs(6));
+        s.need_correction();
+        let now = Instant::now();
+        let wait = |ms| s.pass_wish.lock().wait(&timing, now + Duration::from_millis(ms));
+        assert!(matches!(wait(600), schedule::Wait::For(_)));
+        assert_eq!(wait(850), schedule::Wait::Run);
+        s.pass_wish.lock().edited(now + Duration::from_millis(1800), true);
+        assert_eq!(wait(2000), schedule::Wait::Run);
+        // A hard request cancels the extra delay even if a soft one follows.
+        let (urgent, _, _) = fixture();
+        urgent.full_cost.lock().record(Duration::from_secs(6));
+        urgent.need_correction();
+        urgent.need_pass();
+        urgent.need_correction();
+        let check = Instant::now() + Duration::from_millis(450);
+        assert_eq!(urgent.pass_wish.lock().wait(&timing, check), schedule::Wait::Run);
+        s.pass_now();
+        assert_eq!(wait(0), schedule::Wait::Run);
+    }
+
+    #[test]
     fn semantic_dirty_state_blocks_a_previously_replayable_other_input() {
         let (s, _, origin) = fixture();
         warmup(&s, origin);
@@ -2642,7 +2709,7 @@ mod tests {
         let (request, reasons) = route();
         assert!(request.is_none() && reasons.iter().any(|r| r.contains("semantic context")));
         s.note_semantic_change(3, remote_id, false);
-        assert_eq!(*s.semantic_change.lock(), Some(SemanticChange { revision: 3, origin: ParaId(0), counters_changed: false }), "another semantic origin invalidates the exemption");
+        assert_eq!(*s.semantic_change.lock(), Some(SemanticChange { revision: 3, origin: ParaId(0), counters_changed: false, reference_base: None }), "another semantic origin invalidates the exemption");
         s.layout.lock().snapshot_revision = 3;
         assert!(route().0.is_some());
     }
@@ -2711,6 +2778,8 @@ mod tests {
         assert!(!result.outcome.removed.is_empty());
         assert!(session.shared.semantic_change.lock().is_some(),
             "an unfinished survivor must not hide a deleted cross-unit key");
+        assert_eq!(session.shared.semantic_change.lock().unwrap().origin, ParaId(0),
+            "retyping a survivor cannot restore a label deleted in another span");
     }
 
     #[test]

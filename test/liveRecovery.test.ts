@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { RtexEvent } from '../src/protocol';
-import { realEngineFixture, realEngineUnavailable } from './realEngineFixture';
+import { glyphText, realEngineFixture, realEngineUnavailable } from './realEngineFixture';
 
 type Fixture = Awaited<ReturnType<typeof realEngineFixture>>;
 
@@ -107,6 +107,47 @@ test('changed content recovers live after a real engine crash while failed conte
     assert.ok(!f.events.slice(recovered).some((event) => event.event === 'EngineState' && event.state === 'Restarting'),
       'returning to a known failed body must not crash the live engine again');
     assert.equal(f.events.slice(after).filter((event) => event.event === 'EngineState' && event.state === 'Restarting').length, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a corrected paragraph returns to live editing after three crashes and a clean full layout', {
+  skip: realEngineUnavailable, timeout: 120000,
+}, async () => {
+  const source = [
+    '\\documentclass{article}',
+    '\\newcommand{\\maybecrash}[1]{\\ifnum#1>1\\relax\\directlua{os.exit(1)}\\fi #1}',
+    '\\begin{document}',
+    'A synthetic paragraph before the edited unit.\n\n'.repeat(180),
+    'The recovered value is \\maybecrash{0}.',
+    '\\end{document}',
+  ].join('\n');
+  const f = await realEngineFixture({ source }, true);
+  try {
+    const initial = await f.start();
+    assert.ok(initial.pages_total > 1);
+    const at = f.source.indexOf('\\maybecrash{0}') + '\\maybecrash{'.length;
+    assert.ok(at >= '\\maybecrash{'.length);
+    for (const value of ['2', '3', '4']) {
+      const after = f.events.length;
+      const crash = await f.edit(at, at + 1, value);
+      assert.equal(crash.routed, 'fast', crash.reasons.join(', '));
+      const restart = await f.waitFor(after, e => e.event === 'EngineState' && e.state === 'Restarting', 'synthetic crash');
+      await f.waitFor(f.events.indexOf(restart) + 1, e => e.event === 'EngineState' && e.state === 'Ready', 'replacement live engine');
+    }
+    const after = f.events.length;
+    const fixed = await f.edit(at, at + 1, '0');
+    assert.equal(fixed.routed, 'background');
+    assert.ok(fixed.reasons.some(r => r.includes('recovery attempts are exhausted')), fixed.reasons.join(', '));
+    await f.waitFor(after, e => e.event === 'LayoutUpdate' && e.source_revision === fixed.source_revision &&
+      e.compile.state === 'Ok' && e.convergence.state === 'Converged', 'corrected current full layout');
+    const update = await f.editLive(at, at + 1, '1', 'typing in the recovered paragraph');
+    assert.match(glyphText(update.dl).replace(/\s/g, ''), /recoveredvalueis1\./);
+    const repeat = await f.edit(at, at + 1, '2');
+    assert.equal(repeat.routed, 'background');
+    assert.ok(repeat.reasons.some(r => r.includes('this version hung or crashed')), repeat.reasons.join(', '));
+    assert.equal(f.events.filter(e => e.event === 'EngineState' && e.state === 'Restarting').length, 3);
   } finally {
     await f.close();
   }

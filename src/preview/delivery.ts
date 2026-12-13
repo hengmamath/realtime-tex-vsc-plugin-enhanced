@@ -148,14 +148,28 @@ export class PreviewDelivery {
     // result may have overtaken this background job, so retain those IDs through its layout.
     const removed = [...this.displayed.overlays].filter(([id, shown]) => {
       const wanted = this.desired.overlays.get(id);
-      return !wanted || wanted.dl !== shown.dl || wanted.revision !== shown.revision;
+      if (!wanted) return true;
+      if (wanted.revision === shown.revision) return wanted.dl !== shown.dl;
+      // While a newer edit loads, keep the visible one if it still postdates this background.
+      const keep = job.input.keepFromRevision;
+      if (keep === null || shown.revision < keep || shown.revision > wanted.revision) return true;
+      // The engine checked that the newest rows fit. An older, taller edit may
+      // cover a neighbour when the underlying page changes.
+      const changed = (f: Fragment) => this.pendingPages.has(f.page);
+      if (!shown.fragments.some(changed) && !wanted.fragments.some(changed)) return false;
+      return shown.dl.lines.length !== wanted.dl.lines.length || shown.dl.lines.some((line, i) => {
+        const next = wanted.dl.lines[i];
+        return line.x !== next.x || line.y !== next.y || line.w > next.w || line.h > next.h || line.d > next.d;
+      });
     }).map(([id]) => id);
     // Dropping a deletion tombstone before replacing its background can expose old ink
     // beside a newer merged overlay. Apply the removals in the same layout packet.
     const keepFromRevision = this.desired.overlays.size ? 0 : null;
+    const delta = this.changedPlacements(job.input.placements);
     const message: Extract<HostToWebview, { type: 'layout' }> = {
       type: 'layout', pages, pagesTotal: job.input.pagesTotal,
-      placements: job.input.placements, keepFromRevision, dropOverlayIds: removed, pdf,
+      placements: delta ?? job.input.placements, placementDelta: delta !== undefined,
+      keepFromRevision, dropOverlayIds: removed, pdf,
     };
     this.displayed.applyLayout(message);
     this.displayedVersion = job.input.layoutVersion;
@@ -164,6 +178,20 @@ export class PreviewDelivery {
     this.hooks.didLayout?.(job.input);
     // Jobs dependent on new placements can now use the engine's current fragments.
     for (const paragraph of this.paragraphs.values()) this.flushParagraph(paragraph);
+  }
+
+  /** Diff against the last posted layout. Superseded jobs never reached the webview.
+   * A structural change needs a full replacement to preserve ID order and removals. */
+  private changedPlacements(placements: Placement[]): Placement[] | undefined {
+    if (!this.displayed.hasLayout || placements.length !== this.displayed.placements.size) return;
+    const changed: Placement[] = [];
+    let i = 0;
+    for (const [id, fragments] of this.displayed.placements) {
+      const next = placements[i++];
+      if (next.par_id !== id) return;
+      if (!samePlacements(fragments, next.fragments, 'all')) changed.push(next);
+    }
+    return changed;
   }
 
   private flushParagraph(job: ParagraphJob): void {
@@ -175,7 +203,7 @@ export class PreviewDelivery {
     // Early delivery is safe only against an existing compatible base. New units or a
     // changed page/row placement wait for that layout instead of flashing in a wrong spot.
     if (this.displayedVersion !== this.layoutVersion &&
-      (job.requiresPdf || !samePlacements(this.displayed.placements.get(parId), this.desired.placements.get(parId)))) return;
+      (job.requiresPdf || !samePlacements(this.displayed.placements.get(parId), this.desired.placements.get(parId), 'geometry'))) return;
     if (overlay.fragments.some((fragment) => !this.displayed.pages.has(fragment.page))) return;
     this.displayed.applyParagraph(parId, dl, overlay.fragments, revision);
     this.hooks.post({ type: 'paragraph', parId, dl, fragments: overlay.fragments, revision });
@@ -186,11 +214,12 @@ export class PreviewDelivery {
   }
 }
 
-function samePlacements(a: readonly Fragment[] | undefined, b: readonly Fragment[] | undefined): boolean {
+function samePlacements(a: readonly Fragment[] | undefined, b: readonly Fragment[] | undefined, compare: 'all' | 'geometry'): boolean {
   if (!a || !b || a.length !== b.length) return false;
   return a.every((f, i) => {
     const g = b[i];
     return f.page === g.page && f.x === g.x && f.first_line === g.first_line && f.last_line === g.last_line &&
+      (compare === 'geometry' || f.approximate === g.approximate) &&
       f.xs.length === g.xs.length && f.baselines.length === g.baselines.length &&
       f.xs.every((x, j) => x === g.xs[j]) && f.baselines.every((y, j) => y === g.baselines[j]);
   });

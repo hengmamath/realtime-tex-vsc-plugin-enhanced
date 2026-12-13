@@ -8,7 +8,7 @@ import { findDestination, pageNavigation, rowBands } from './links';
 import { navigationKey, NavigationDirection, parsePageNumber, ReadingHistory, ReadingPosition } from './navigation';
 import { pageBox, pageGeometryKey } from './pageBox';
 import { initPdfWorker, openPdf, PdfDoc, pdfPageTransform, rasterizePdfImage, renderPdfPage } from './pdf';
-import { mul } from './affine';
+import { inversePoint, mul, pdfRowTransform, rotatedViewport } from './affine';
 import { FontStore, ImageStore, inexactReason, Mat, Painter } from './render';
 import { BoundedRasterCache } from './rasterCache';
 import type { OutlineEntry, OutlineViewState } from '../src/outline';
@@ -482,7 +482,11 @@ async function renderPage(n: number): Promise<void> {
   const lines = hidden.size ? pu.dl.lines.filter((_, i) => !hidden.has(i)) : pu.dl.lines;
   const overlays = model.overlaysOn(n);
   const requiredFonts = new Set(usedResources(hidden.size ? { ...pu.dl, lines } : pu.dl).fonts.keys());
-  for (const { overlay } of overlays) for (const key of usedResources(overlay.dl).fonts.keys()) requiredFonts.add(key);
+  for (const { overlay, rows } of overlays) {
+    const visibleInk = rows.length === overlay.dl.lines.length
+      ? overlay.dl : { ...overlay.dl, lines: rows.map(row => row.line) };
+    for (const key of usedResources(visibleInk).fonts.keys()) requiredFonts.add(key);
+  }
   if (fonts.hasPending(requiredFonts)) {
     // Only this page's fonts gate its first correct frame. Keep the previous canvas
     // while loading; unrelated or obsolete font work must not delay new live ink.
@@ -574,14 +578,14 @@ async function renderPage(n: number): Promise<void> {
   canvas.style.height = `${box.cssHeight}px`;
   el.replaceChild(canvas, old);
   releaseCanvas(old);
+  const pdfViewport = pdfViewports.get(background);
+  const transform = pdfViewport && navigationTransform(pdfViewport, hSp, k * dpr);
   const words = pageWords(pu.dl, lines, overlays, id => {
     const owned = model.ownLines(n, id);
     if (owned.size) return Math.min(...owned);
-  });
+  }, rotatedViewport(transform));
   renderTextLayer(el.querySelector<HTMLElement>('.text-layer')!, words, k);
-  const pdfViewport = pdfViewports.get(background);
-  navigationFrames.set(n, { page: pu, geometry: pageGeometry.get(n),
-    transform: pdfViewport && navigationTransform(pdfViewport, hSp, k * dpr) });
+  navigationFrames.set(n, { page: pu, geometry: pageGeometry.get(n), transform });
   renderReferenceLinks(el, n, k);
   scheduleOutlineRefresh();
   const badge = el.querySelector<HTMLElement>('.badge')!;
@@ -851,7 +855,10 @@ async function followDestination(target: string, destination: NonNullable<Return
         try {
           transform = navigationTransform(await pdfPageTransform(doc, page, box.pixelWidth, box.pixelHeight), height, scale);
         } catch (error) { post({ type: 'log', message: `pdf navigation ${page}: ${String(error)}` }); }
-        if (!current() || doc !== pdfDoc || scale !== cssScale() * (window.devicePixelRatio || 1)) return;
+        if (!current()) return;
+        if (doc !== pdfDoc || scale !== cssScale() * (window.devicePixelRatio || 1)) {
+          return followDestination(target, destination, request);
+        }
         // Painting or resource loading may have switched the page back to native meanwhile.
         const frame = navigationFrame(page);
         if (frame) transform = frame.transform;
@@ -902,7 +909,14 @@ function jumpFromEvent(e: MouseEvent): void {
   if (!el) return;
   const rect = el.getBoundingClientRect();
   const k = cssScale();
-  post({ type: 'jump', page: Number(el.dataset.page), x: (e.clientX - rect.left) / k, y: (e.clientY - rect.top) / k });
+  const page = Number(el.dataset.page), frame = navigationFrame(page);
+  const x = (e.clientX - rect.left) / k, y = (e.clientY - rect.top) / k;
+  const matrix = frame && pdfRowTransform(frame.page.dl, rotatedViewport(frame.transform));
+  // Live ink is painted directly in canvas coordinates over the PDF background.
+  const live = matrix && model.overlaysOn(page).some(({ rows }) =>
+    rowBands(rows).some(([l, t, r, b]) => x >= l && x <= r && y >= t && y <= b));
+  const point = matrix && !live ? inversePoint(matrix, x, y) : { x, y };
+  if (point) post({ type: 'jump', page, ...point });
 }
 document.addEventListener('copy', e => copyPreviewSelection(e, pagesEl));
 document.addEventListener('selectionchange', () => {
@@ -978,10 +992,11 @@ pageJump.addEventListener('submit', e => {
     return;
   }
   referenceRequest++;
-  readingHistory.remember(readingPosition());
+  const before = readingPosition(), top = viewport.scrollTop;
   lastReferenceClick = undefined;
   closePageJump(true);
   restoreAnchor({ page: page - 1, frac: 0 });
+  if (Math.abs(viewport.scrollTop - top) > 1) readingHistory.remember(before);
   pagesEl.querySelectorAll('.marker').forEach(marker => marker.remove());
   updatePageNo();
 });
@@ -1203,13 +1218,7 @@ window.addEventListener('message', (ev: MessageEvent<HostToWebview>) => {
       break;
     case 'layout': {
       const first = !model.hasLayout;
-      const dirtyPages = model.applyLayout({
-        pages: m.pages,
-        pagesTotal: m.pagesTotal,
-        placements: m.placements,
-        keepFromRevision: m.keepFromRevision,
-        dropOverlayIds: m.dropOverlayIds,
-      });
+      const dirtyPages = model.applyLayout(m);
       for (const p of m.pages) pagePdfSerial.set(p.page, m.pdf ? pdfSerial + 1 : Infinity);
       if (m.pdf) {
         const serial = ++pdfSerial;

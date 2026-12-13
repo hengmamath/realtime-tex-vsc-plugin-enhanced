@@ -36,3 +36,34 @@ test('showonlyrefs keeps proof edits live and removes equation tags after refere
     await f.close();
   }
 });
+
+test('editing a reference keeps independent prose live while numbered units await fresh tags', {
+  skip: realEngineUnavailable, timeout: 90000,
+}, async () => {
+  const f = await realEngineFixture({ source: String.raw`\documentclass{article}
+\usepackage{mathtools}
+\mathtoolsset{showonlyrefs}
+\begin{document}
+\begin{equation}\label{used} x=y \end{equation}
+
+PROSE has $a+b$.
+
+See \eqref{used}.
+\end{document}
+` });
+  try {
+    await f.start();
+    const at = f.source.indexOf('\\eqref{used}');
+    await f.edit(at, at + '\\eqref{used}'.length, 'the identity');
+    const live = await f.editMarker('PROSE');
+    const math = f.source.indexOf('x=y');
+    const numbered = await f.edit(math, math + 1, 'z');
+    assert.equal(numbered.routed, 'background');
+    assert.ok(numbered.reasons.some(reason => reason.includes('semantic context')));
+    const final = await f.layout(numbered.source_revision);
+    assert.equal(final.versions.source_revision, numbered.source_revision);
+    assert.ok(final.versions.source_revision > live.versions.source_revision);
+    const restored = await f.editLive(math, math + 1, 'x', 'equation after tag removal');
+    assert.ok(!glyphText(restored.dl).includes('(1)'));
+  } finally { await f.close(); }
+});

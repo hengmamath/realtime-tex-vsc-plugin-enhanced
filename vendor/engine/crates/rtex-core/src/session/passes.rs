@@ -13,7 +13,9 @@ pub(super) fn background_thread(s: Arc<Shared>) {
     'commands: while let Ok(cmd) = s.bg_signal.1.recv() {
         match cmd {
             BgCmd::Quit => break,
-            BgCmd::Export(job, out) if !s.shutdown.load(Ordering::SeqCst) => run_export(&s, job, out),
+            BgCmd::Export(job, out, texts) if !s.shutdown.load(Ordering::SeqCst) => {
+                run_export(&s, job, out, &texts)
+            }
             BgCmd::Export(..) => break,
             BgCmd::Pass => {
                 if s.bg_paused.load(Ordering::SeqCst) {
@@ -42,8 +44,8 @@ pub(super) fn background_thread(s: Arc<Shared>) {
                         Ok(BgCmd::Quit) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                             break 'commands
                         }
-                        Ok(BgCmd::Export(job, out)) if !s.shutdown.load(Ordering::SeqCst) => {
-                            run_export(&s, job, out)
+                        Ok(BgCmd::Export(job, out, texts)) if !s.shutdown.load(Ordering::SeqCst) => {
+                            run_export(&s, job, out, &texts)
                         }
                         Ok(BgCmd::Export(..)) => break 'commands,
                     }
@@ -194,9 +196,11 @@ pub(super) fn prepare_standby(s: &Shared) {
 }
 
 pub(super) fn texts_of(files: &BTreeMap<String, FileBuf>) -> BTreeMap<String, String> {
+    // TeX's input names and the disk spelling must always see the same buffer.
     files
         .iter()
-        .map(|(n, fb)| (n.clone(), fb.text.clone()))
+        .flat_map(|(n, fb)| std::iter::once(n).chain(&fb.aliases)
+            .map(move |name| (name.clone(), fb.text.clone())))
         .collect()
 }
 
@@ -231,10 +235,9 @@ pub(super) fn snapshot(s: &Shared) -> (BTreeMap<String, String>, Vec<SnapshotSpa
     let rev = s.source_revision.load(Ordering::SeqCst);
     let policy = s.policy.lock();
     let inputted = s.inputted.lock();
-    let mut texts = BTreeMap::new();
+    let texts = texts_of(&files);
     let mut spans = Vec::new();
     for (name, fb) in files.iter() {
-        texts.insert(name.clone(), fb.text.clone());
         spans.extend(crate::layout::snapshot_spans_of(
             fb,
             name,
@@ -649,7 +652,9 @@ pub(super) fn deliver_layout(
         candidate.layout_version = layout.layout_version;
         candidate.context_revision = layout.context_revision;
         candidate.page_hashes = layout.page_hashes.clone();
-        let changed = match candidate.install(cap, spans.clone(), rev) {
+        let aliases = files.iter().flat_map(|(key, fb)| fb.aliases.iter()
+            .map(move |name| (name.as_str(), key.as_str()))).collect();
+        let changed = match candidate.install_with_aliases(cap, spans.clone(), rev, &aliases) {
             Ok(c) => {
                 let current = files.values().flat_map(|fb| fb.spans.iter().map(|sp| sp.id)).collect();
                 if !s.live.lock().can_reanchor(&candidate, &current) {
@@ -694,9 +699,7 @@ pub(super) fn deliver_layout(
                         .filter(|d| d.severity == "error")
                         .map(|d| (d.file.as_deref(), d.line)),
                 );
-                if layout.clean_final_capture {
-                    s.live.lock().clear_resolved_leaks(&layout);
-                }
+                s.live.lock().on_clean_capture(&layout, &files);
                 c
             }
             Err(e) => {
@@ -960,10 +963,72 @@ fn catch_up(s: &Shared, rev: Revision) {
     }
 }
 
-pub(super) fn run_export(s: &Shared, job: u64, out: PathBuf) {
-    let (texts, _spans, _rev) = snapshot(s);
+#[test]
+#[cfg(unix)]
+fn publishing_pdf_preserves_private_and_read_only_exports() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("rtex-publish-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let pdf = dir.join("input.pdf");
+    let out = dir.join("result.pdf");
+    fs::write(&pdf, b"first").unwrap();
+    publish_pdf(&pdf, &out, 1, true).unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&pdf, b"second").unwrap();
+    assert!(publish_pdf(&pdf, &out, 2, false).is_err());
+    assert_eq!(fs::read(&out).unwrap(), b"first");
+    publish_pdf(&pdf, &out, 3, true).unwrap();
+    let private = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::write(&pdf, b"third").unwrap();
+    let denied = publish_pdf(&pdf, &out, 4, true).is_err();
+    let saved = fs::read(&out).unwrap();
+    let entries = fs::read_dir(&dir).unwrap().count();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(private, 0o600);
+    assert!(denied);
+    assert_eq!(saved, b"second");
+    assert_eq!(entries, 2);
+}
+
+fn publish_pdf(pdf: &Path, out: &Path, job: u64, replace: bool) -> std::io::Result<()> {
+    use std::fs::{self, File};
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    // Rename alone would bypass a read-only target and could expose a private PDF.
+    if out.try_exists()? {
+        let meta = fs::symlink_metadata(out)?;
+        if !replace || !meta.is_file() || meta.permissions().readonly() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        File::options().write(true).open(out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(meta.permissions().mode() & 0o777);
+        }
+    }
+    // Stage beside the destination so an interrupted copy cannot truncate the last good PDF.
+    let tmp = out.with_extension(format!("rtex-{}-{job}.tmp", std::process::id()));
+    let mut source = File::open(pdf)?;
+    let mut dest = options.open(&tmp)?;
+    let copied = std::io::copy(&mut source, &mut dest);
+    drop(dest);
+    let result = copied.and_then(|_| {
+        if replace { fs::rename(&tmp, out) } else { fs::hard_link(&tmp, out) }
+    });
+    if !replace || result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn run_export(s: &Shared, job: u64, out: PathBuf, texts: &BTreeMap<String, String>) {
     let snap_dir = s.cfg.build_dir.join("export-src");
-    if let Err(e) = write_snapshot(&s.cfg.project_root, &texts, &snap_dir) {
+    if let Err(e) = write_snapshot(&s.cfg.project_root, texts, &snap_dir) {
         s.events
             .send(Event::PdfExported {
                 job_id: job,
@@ -1005,22 +1070,15 @@ pub(super) fn run_export(s: &Shared, job: u64, out: PathBuf) {
             } else {
                 CompileStatus::Ok
             };
-            let path = if usable_pdf {
-                if let Some(parent) = out.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::fs::copy(&o.capture.pdf, &out)
-                    .ok()
-                    .map(|_| out.clone())
-            } else {
-                None
-            };
+            // A readable PDF with TeX errors can be saved to a new path, never over an existing file.
+            let path = (usable_pdf && publish_pdf(&o.capture.pdf, &out, job, errors == 0).is_ok())
+                .then_some(out);
             s.events
                 .send(Event::PdfExported {
                     job_id: job,
                     path,
                     status,
-                    converged: o.aux_stable && errors == 0,
+                    converged: usable_pdf && o.aux_stable && errors == 0,
                     passes: o.passes,
                 })
                 .ok();

@@ -33,7 +33,10 @@ impl Shared {
         let (first_line, _) = fb.line_range(span);
         let mut reasons: Vec<String> = Vec::new();
         if self.semantic_change.lock().as_ref().is_some_and(|change|
-            change.revision > layout.snapshot_revision && change.origin != span.id) {
+            change.revision > layout.snapshot_revision && change.origin != span.id
+                && !(change.reference_base == Some(layout.snapshot_revision) && layout.unit(span.id).is_some_and(|unit|
+                    unit.captured.kind == "par" && unit.advanced().is_empty())
+                    && crate::eligibility::independent_prose(text, policy))) {
             reasons.push("semantic context is waiting for a full compile".into());
         }
         if matches!(span.kind, SpanKind::Preamble | SpanKind::Trailer) {

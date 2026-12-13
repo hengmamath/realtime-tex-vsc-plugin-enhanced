@@ -270,6 +270,65 @@ const rotatedPdf = (_page, width) => [0, width / 2000 * 1.00375, width / 2000 * 
 const referenceClick = (h, link) => h.elements.get('pages').listeners.get('click')({ target: link,
   detail: 1, timeStamp: 1000, clientX: 100, clientY: 100 });
 
+test('rotated PDF references and source clicks use both the viewport and the landscape text box', async () => {
+  for (const landscape of [false, true]) {
+    const h = harness(), message = layout(100, 1);
+    const dl = message.pages[0].dl;
+    dl.flags = { page_rotate: 1, page_rotate_detail: 90 };
+    if (landscape) {
+      const pivot = 800 * SP;
+      dl.other = [['M', 'save', pivot, pivot, ''], ['M', 'set', pivot, pivot, '0 1 -1 0'], ['M', 'restore', pivot, pivot, '']];
+      dl.lines[0].x = pivot + 20 * SP;
+      dl.lines[0].w = 120 * SP;
+      dl.lines[0].items[0][2] += pivot;
+      dl.lines[0].items[1][4] += pivot;
+    }
+    h.send(message);
+    h.resolve(0, undefined, { transform: (_, w) => [0, w / 1000 * 1.00375, w / 1000 * 1.00375, 0, 0, 0] });
+    await h.flush();
+    const pages = h.elements.get('pages'), p = pages.children[0];
+    const target = p.querySelector('.reference-links').children[0];
+    const center = (a, b) => parseFloat(target.style[a]) + parseFloat(target.style[b]) / 2;
+    const clientX = center('left', 'width'), clientY = center('top', 'height');
+    const unit = p.querySelector('canvas').width / 1000;
+    assert.ok(Math.abs(clientX / unit - (landscape ? 310 : 895)) < 0.001);
+    assert.ok(Math.abs(clientY / unit - (landscape ? 105 : 110)) < 0.001);
+    pages.listeners.get('click')({ target, metaKey: true, clientX, clientY });
+    const hit = h.posts.at(-1);
+    assert.ok(Math.abs(hit.x / SP - (landscape ? 910 : 110)) < 0.001);
+    assert.ok(Math.abs(hit.y / SP - 105) < 0.001);
+    const text = p.querySelector('.text-layer').children[0].children[0];
+    assert.ok(Math.abs(parseFloat(text.style.left) / unit - (landscape ? 300 : 908)) < 0.001);
+    assert.ok(Math.abs(parseFloat(text.style.top) / unit - (landscape ? 92 : 100)) < 0.001);
+
+    h.send({ type: 'paragraph', parId: 5, revision: 2, dl: page(200).dl,
+      fragments: [{ page: 1, first_line: 1, last_line: 1, x: 0, xs: [0], baselines: [600 * SP] }] });
+    await h.flush();
+    const live = p.querySelector('.reference-links').children.at(-1);
+    pages.listeners.get('click')({ target: live, metaKey: true, clientX: parseFloat(live.style.left) + 3,
+      clientY: parseFloat(live.style.top) + 3 });
+    const clicked = h.posts.at(-1);
+    assert.ok(Math.abs(clicked.x / SP - 200) < 1 && Math.abs(clicked.y / SP - 600) < 1);
+  }
+});
+
+test('submitting the current page at its top preserves forward history', async () => {
+  const h = harness(), message = layout(100, null);
+  message.pages.push({ ...page(100), page: 2 });
+  message.pagesTotal = 2;
+  h.send(message);
+  await h.flush();
+  const go = n => {
+    h.elements.get('pageInput').value = String(n);
+    h.elements.get('pageJump').listeners.get('submit')({ preventDefault() {} });
+  };
+  go(1); go(2);
+  h.send({ type: 'navigate', direction: 'back' });
+  go(1);
+  h.send({ type: 'navigate', direction: 'forward' });
+  assert.equal(h.elements.get('viewport').scrollTop, h.elements.get('pages').children[1].offsetTop);
+});
+
 test('PDF hotspots and destination highlights follow painted geometry through cache reuse and native fallback', async () => {
   const h = harness(), message = layout(100, 1);
   message.pages[0].dl.other = [['D', 'name:equation.1', 100 * SP, 400 * SP]];
@@ -391,8 +450,8 @@ test('a failed PDF open still jumps to the latest live destination', async () =>
   assert.ok(Math.abs(h.elements.get('viewport').scrollTop - (target.offsetTop + 700 * 4 / 3 / 1.00375 - 245)) < 0.001);
 });
 
-test('pending offscreen PDF navigation cannot override newer navigation or a replacement document', async () => {
-  for (const action of ['source', 'back', 'reset', 'layout']) {
+test('pending offscreen PDF navigation respects new targets and retries changed geometry', async () => {
+  for (const action of ['source', 'back', 'reset', 'layout', 'zoom', 'reload']) {
     const h = harness(), message = layout(100, 1), geometry = deferred();
     message.pages.push({ ...page(100), page: 2 });
     message.pages[1].dl.other = [['D', 'name:equation.1', 100 * SP, 400 * SP]];
@@ -408,10 +467,19 @@ test('pending offscreen PDF navigation cannot override newer navigation or a rep
     if (action === 'source') h.send({ type: 'reveal', page: 1, x: 0, y: 500 * SP, force: true });
     else if (action === 'back') h.send({ type: 'navigate', direction: 'back' });
     else if (action === 'reset') h.send({ type: 'reset' });
-    else h.send(layout(100, null));
+    else if (action === 'zoom') h.click(h.elements.get('zoomIn'));
+    else if (action === 'reload') {
+      h.send({ ...layout(100, 2), pagesTotal: 2 });
+      h.resolve(1, undefined, { numPages: 2, transform: rotatedPdf });
+      await h.flush();
+    } else h.send(layout(100, null));
     const expected = h.elements.get('viewport').scrollTop;
     geometry.resolve(rotatedPdf(2, target.offsetWidth));
     await h.flush();
+    if (action === 'zoom' || action === 'reload') {
+      assert.ok(h.elements.get('viewport').scrollTop > 900, action);
+      continue;
+    }
     assert.equal(h.elements.get('viewport').scrollTop, expected, action);
     assert.equal(h.elements.get('navBack').disabled, true, 'canceled navigation must not add history');
   }

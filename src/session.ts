@@ -8,6 +8,7 @@ import { PreviewModel } from '../webview/model';
 import { buildDirFor, debugDir, engineArgs, exportPathFor, managedBuildRoot, processEnv, resolveServer, ServerLocation } from './config';
 import { discoverBuildCacheRoots, holdBuildCache, preserveCustomBuildCaches, type CacheLease } from './buildCache';
 import { ShadowText } from './edits';
+import { mapParentInputs, regularChapter, touchesParentInput } from './parentInputs';
 import { LiveGutter } from './gutter';
 import type { LiveMark } from './liveMarks';
 import type { Action, ScreenKind } from './messages';
@@ -60,6 +61,7 @@ const ACTIONS = {
 export class Session implements vscode.Disposable {
   readonly projectRoot: string;
   readonly mainRel: string;
+  private parentInputs = new Map<string, string>();
   readonly buildDir: string;
   /** Pages, placements and overlays (same rules as the webview; used to replay and to sync). */
   readonly model = new PreviewModel();
@@ -75,6 +77,9 @@ export class Session implements vscode.Disposable {
   private cacheLease: CacheLease | undefined;
   private server: ServerLocation | undefined;
   private shadows = new Map<string, ShadowText>();
+  /** Body offset while the main appears self-contained. Once an input is possible, the
+   * engine can retain that file's buffer even after its reference disappears. */
+  private standaloneBody: number | undefined;
   private readonly sourceLines = new SourceLineJournal();
   /** A captured file is already an engine input. Opening it for a source click must not
    * replace that buffer (and invalidate the click) just because it was previously closed. */
@@ -228,6 +233,7 @@ export class Session implements vscode.Disposable {
       const roots = await discoverBuildCacheRoots(this.ctx.storageUri?.fsPath, this.ctx.globalStorageUri.fsPath);
       await preserveCustomBuildCaches(roots, this.buildDir);
     }
+    const entries = this.isBuildFile(this.mainFile) ? undefined : await fs.readdir(this.projectRoot).catch(() => undefined);
     if (this.disposed || lifecycle !== this.lifecycle) return;
     const env = processEnv(this.ctx, this.server);
     this.log.appendLine(`[start] bundled enhanced runtime ${this.server.version}: ${env.RTEX_TEXDIR}`);
@@ -276,7 +282,24 @@ export class Session implements vscode.Disposable {
     this.pendingFromRevision = 0;
     this.diskTexts.clear();
     this.fileGenerations.clear();
+    this.parentInputs.clear();
+    this.standaloneBody = undefined;
+    if (entries && !entries.some(name => LOCAL_TEX_SUPPORT.test(name))) {
+      // rtex initially loads inputs from disk, even when a dirty editor dropped those
+      // references. Reuse this read for the startup BOM/line-ending comparison below.
+      try {
+        const disk = readFileSync(this.mainFile, 'utf8');
+        this.diskTexts.set(this.mainRel, disk);
+        this.standaloneBody = standaloneBodyStart(disk);
+      } catch { /* Uncertain input graph: keep synchronizing all project sources. */ }
+    }
     for (const doc of vscode.workspace.textDocuments) this.onDidOpenDocument(doc);
+    if (!this.shadows.has(this.mainRel)) {
+      try {
+        const text = this.diskTexts.get(this.mainRel) ?? readFileSync(this.mainFile, 'utf8');
+        if (text.includes('../')) this.sendDocument(proc, this.mainRel, text, text);
+      } catch { /* The engine reports a missing main file. */ }
+    }
     this.watchFiles();
   }
 
@@ -376,12 +399,38 @@ export class Session implements vscode.Disposable {
     return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
   }
 
+  private trackProjectSources(): void {
+    if (this.standaloneBody === undefined) return;
+    this.standaloneBody = undefined;
+    // A newly referenced editor may have been dirty since before startup. Install
+    // its current text before the triggering main edit (and any subsequent export).
+    for (const doc of vscode.workspace.textDocuments) {
+      if (!doc.isClosed && doc.fileName !== this.mainFile) this.onDidOpenDocument(doc);
+    }
+  }
+
+  private checkMainInputs(text: string | undefined, changes?: readonly vscode.TextDocumentContentChangeEvent[]): void {
+    if (this.standaloneBody === undefined) return;
+    if (text !== undefined && changes?.length === 1 && changes[0].rangeOffset > this.standaloneBody) {
+      // A directive can straddle either edge of an insertion or deletion. Ordinary
+      // body typing inspects only the changed text and nearby control words.
+      const { rangeOffset, text: inserted } = changes[0];
+      const near = text.slice(Math.max(0, rangeOffset - 40), rangeOffset + inserted.length + 40);
+      if (TEX_INPUT.test(near)) this.trackProjectSources();
+      return;
+    }
+    const body = text === undefined ? undefined : standaloneBodyStart(text);
+    if (body === undefined) this.trackProjectSources();
+    else this.standaloneBody = body;
+  }
+
   /** Path of `doc` relative to the project root when the session tracks it. */
   relPath(doc: vscode.TextDocument): string | undefined {
     if (doc.uri.scheme !== 'file' || !/\.tex$/i.test(doc.fileName)) return undefined;
     const rel = path.relative(this.projectRoot, doc.fileName);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
     if (this.isBuildFile(doc.fileName)) return undefined;
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return this.parentInputs.get(doc.fileName);
+    if (this.standaloneBody !== undefined && rel !== this.mainRel) return undefined;
     return rel.split(path.sep).join('/');
   }
 
@@ -406,6 +455,11 @@ export class Session implements vscode.Disposable {
       this.sendDocument(proc, rel, shadow.text, before);
       return;
     }
+    if (rel === this.mainRel && touchesParentInput(before, shadow.text, e.contentChanges)) {
+      this.sendDocument(proc, rel, shadow.text, before);
+      return;
+    }
+    if (rel === this.mainRel) this.checkMainInputs(shadow.text, e.contentChanges);
     for (let i = 0; i < edits.length; i++) {
       const ed = edits[i];
       const recorded = this.sourceLines.submit(lineChanges[i]);
@@ -428,6 +482,33 @@ export class Session implements vscode.Disposable {
   /** Register the same source change as the command sent to the engine. Recording the
    * acknowledgement revision keeps old background pages aligned with current buffers. */
   private sendDocument(proc: RtexProcess, rel: string, text: string | undefined, before?: string): void {
+    if (rel === this.mainRel) this.checkMainInputs(text);
+    if (rel === this.mainRel && (this.parentInputs.size || text?.includes('../')) && vscode.workspace.isTrusted !== false) {
+      const previous = this.parentInputs;
+      this.parentInputs = new Map();
+      if (text) text = mapParentInputs(this.projectRoot, text, this.parentInputs, file => this.isBuildFile(file));
+      let changed = false;
+      for (const [file, alias] of previous) {
+        if (this.parentInputs.get(file) === alias) continue;
+        changed = true;
+        this.fileGenerations.delete(file);
+        this.shadows.delete(alias);
+        this.diskTexts.delete(alias);
+        this.sendDocument(proc, alias, undefined);
+      }
+      for (const [file, alias] of this.parentInputs) {
+        if (previous.get(file) === alias) continue;
+        changed = true;
+        const doc = vscode.workspace.textDocuments.find(d => d.fileName === file && !d.isClosed);
+        if (doc) { this.onDidOpenDocument(doc); continue; }
+        try {
+          const disk = readFileSync(file, 'utf8');
+          this.diskTexts.set(alias, disk);
+          this.sendDocument(proc, alias, disk);
+        } catch { /* The missing input will be reported by TeX. */ }
+      }
+      if (changed && this.watchers.length) this.watchFiles();
+    }
     // BOM/EOL normalization changes engine bytes, but leaves every visible source line intact.
     const sameLines = before !== undefined && before.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
       === (text ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
@@ -456,8 +537,9 @@ export class Session implements vscode.Disposable {
       try { before = readFileSync(doc.fileName, 'utf8'); } catch { /* The open editor remains authoritative. */ }
     }
     this.shadows.set(rel, new ShadowText(text));
+    this.diskTexts.delete(rel);
     // rtex loaded the main file from disk; other files only when they are sent
-    if (doc.isDirty || before !== text
+    if (doc.isDirty || before !== text || (rel === this.mainRel && text.includes('../'))
       || (rel !== this.mainRel && !this.openingSourceFiles.has(rel))) this.sendDocument(this.proc, rel, text, before);
   }
 
@@ -476,7 +558,7 @@ export class Session implements vscode.Disposable {
     const current = () => proc === this.proc && this.fileGenerations.get(doc.fileName) === generation
       && !vscode.workspace.textDocuments.some((open) => open.fileName === doc.fileName && !open.isClosed);
     try {
-      const disk = await fs.readFile(doc.fileName, 'utf8');
+      const disk = await this.readSource(doc.fileName);
       if (!current()) return;
       // the engine holds this text once the editor is closed: a later external change back to
       // an older text must not be taken for one already sent
@@ -525,6 +607,13 @@ export class Session implements vscode.Disposable {
     }
   }
 
+  private async readSource(file: string): Promise<string> {
+    if (this.parentInputs.has(file) && !regularChapter(path.dirname(this.projectRoot), file)) {
+      throw Object.assign(new Error('Missing shared chapter'), { code: 'ENOENT' });
+    }
+    return fs.readFile(file, 'utf8');
+  }
+
   private watchers: vscode.Disposable[] = [];
   private watchFiles(): void {
     this.disposeWatchers();
@@ -539,6 +628,9 @@ export class Session implements vscode.Disposable {
       if (!current()) return;
       const file = uri.fsPath;
       if (this.isBuildFile(file) || /[\\/](build|\.git|node_modules)[\\/]/.test(path.relative(this.projectRoot, file))) return;
+      // Local package code can itself end in .tex (e.g. tikzlibrary*.code.tex).
+      if (LOCAL_TEX_SUPPORT.test(file)) this.trackProjectSources();
+      if (this.standaloneBody !== undefined && /\.tex$/i.test(file) && file !== this.mainFile) return;
       // Even a failed newer event must invalidate older reads of the same file.
       const generation = (this.fileGenerations.get(file) ?? 0) + 1;
       this.fileGenerations.set(file, generation);
@@ -547,17 +639,17 @@ export class Session implements vscode.Disposable {
       if (!latest()) return;
       if (/\.(aux|log|synctex\.gz|fls|fdb_latexmk|out|toc|bbl|blg|bcf|run\.xml)$/i.test(file)) return;
       if (path.resolve(file) === path.resolve(exportPathFor(this.mainFile))) return;
-      const rel = path.relative(this.projectRoot, file).split(path.sep).join('/');
+      const rel = this.parentInputs.get(file) ?? path.relative(this.projectRoot, file).split(path.sep).join('/');
       const open = vscode.workspace.textDocuments.find((d) => d.fileName === file);
       if (/\.tex$/i.test(file)) {
         if (open && !open.isClosed) return; // the editor's buffer is authoritative
         try {
-          const [text, st] = await Promise.all([fs.readFile(file, 'utf8'), fs.stat(file)]);
+          const [text, st] = await Promise.all([this.readSource(file), fs.stat(file)]);
           if (!latest()) return;
           if (vscode.workspace.textDocuments.some((doc) => doc.fileName === file && !doc.isClosed)) return;
           // Ignore old startup notifications unless we know the engine holds different text.
           const before = this.diskTexts.get(rel);
-          if ((st.mtimeMs <= this.startedAt && before === undefined) || before === text) return;
+          if ((st.mtimeMs <= this.startedAt && before === undefined && !this.parentInputs.has(file)) || before === text) return;
           this.diskTexts.set(rel, text);
           this.sendDocument(proc, rel, text, before);
         } catch (error) {
@@ -591,6 +683,11 @@ export class Session implements vscode.Disposable {
     };
     this.watchers.push(w, w.onDidChange(changed), w.onDidCreate(changed), w.onDidDelete(changed),
       { dispose: () => { active = false; clearTimeout(timer); } });
+    for (const file of this.parentInputs.keys()) {
+      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(path.dirname(file), path.basename(file)));
+      const update = (uri: vscode.Uri) => uri.fsPath === file && changed(uri);
+      this.watchers.push(watcher, watcher.onDidChange(update), watcher.onDidCreate(update), watcher.onDidDelete(update));
+    }
   }
 
   private disposeWatchers(): void {
@@ -706,6 +803,14 @@ export class Session implements vscode.Disposable {
       `[layout] v${ev.versions.layout_version}: ${ev.pages_total} pages (${ev.pages_changed.length} changed), ${ev.compile.state}, ${ev.convergence.state}, ${ev.wall_ms} ms`,
     );
     if (ev.compile.state === 'Failed') {
+      // The engine can start its disk pass before the shared chapters and
+      // main editor arrive. A newer full pass is already pending in that case.
+      if (!this.model.hasLayout && this.hostPass && ev.source_revision !== undefined &&
+          ev.source_revision < this.pendingFromRevision) {
+        if (this.bgDiagnosticsThisPass) this.setDiagnostics('background', [], false);
+        this.bgDiagnosticsThisPass = false;
+        return;
+      }
       this.onFailedPass(ev);
       return;
     }
@@ -792,6 +897,11 @@ export class Session implements vscode.Disposable {
     this.emitStatus();
   }
 
+  private sourcePath(rel: string): string {
+    for (const [file, alias] of this.parentInputs) if (alias === rel) return file;
+    return path.resolve(this.projectRoot, rel);
+  }
+
   private firstError(): RtexDiagnostic | undefined {
     for (const items of this.diags.values()) {
       const e = items.find((d) => d.severity === 'error');
@@ -811,7 +921,7 @@ export class Session implements vscode.Disposable {
     let errors = 0;
     for (const list of this.diags.values()) {
       for (const d of list) {
-        const file = d.file ? path.resolve(this.projectRoot, d.file) : this.mainFile;
+        const file = d.file ? this.sourcePath(d.file) : this.mainFile;
         const line = Math.max(0, (d.line ?? 1) - 1);
         const sev =
           d.severity === 'error'
@@ -845,47 +955,45 @@ export class Session implements vscode.Disposable {
       return undefined;
     }
     const out = exportPathFor(this.mainFile);
-    await fs.mkdir(path.dirname(out), { recursive: true });
+    // Submit before progress UI or filesystem work can let the next edit overtake the request.
+    const pending = new Promise<PdfExportedEvent | undefined>((resolve, reject) => {
+      let id: number | undefined, settled = false;
+      const early = new Map<number, PdfExportedEvent>();
+      const finish = (ev?: PdfExportedEvent, error?: unknown) => {
+        if (settled) return;
+        settled = true;
+        proc.off('event', onEvent);
+        proc.off('exit', gone);
+        early.clear();
+        if (error) reject(error);
+        else resolve(proc === this.proc ? ev : undefined);
+      };
+      const gone = () => finish();
+      const onEvent = (ev: RtexEvent) => {
+        if (ev.event !== 'PdfExported') return;
+        if (id === undefined) early.set(ev.job_id, ev);
+        else if (ev.job_id === id) finish(ev);
+      };
+      // A completion can share the reply's stdout turn, before its await continuation.
+      proc.on('event', onEvent);
+      proc.once('exit', gone);
+      if (!proc.running) { gone(); return; }
+      void proc.request({ cmd: 'export_pdf', out }).then(reply => {
+        if (settled) return;
+        if (proc !== this.proc) { gone(); return; }
+        if (reply.reply !== 'export_pdf') {
+          finish(undefined, new Error(reply.reply === 'error' ? reply.message : 'unexpected reply'));
+          return;
+        }
+        id = reply.job_id;
+        const completed = early.get(id);
+        early.clear();
+        if (completed) finish(completed);
+      }, error => finish(undefined, error));
+    });
     const result = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: `Exporting ${path.basename(out)}…`, cancellable: false },
-      async () => {
-        if (proc !== this.proc) return undefined;
-        return new Promise<PdfExportedEvent | undefined>((resolve, reject) => {
-          let id: number | undefined, settled = false;
-          const early = new Map<number, PdfExportedEvent>();
-          const finish = (ev?: PdfExportedEvent, error?: unknown) => {
-            if (settled) return;
-            settled = true;
-            proc.off('event', onEvent);
-            proc.off('exit', gone);
-            early.clear();
-            if (error) reject(error);
-            else resolve(proc === this.proc ? ev : undefined);
-          };
-          const gone = () => finish();
-          const onEvent = (ev: RtexEvent) => {
-            if (ev.event !== 'PdfExported') return;
-            if (id === undefined) early.set(ev.job_id, ev);
-            else if (ev.job_id === id) finish(ev);
-          };
-          // A completion can share the reply's stdout turn, before its await continuation.
-          proc.on('event', onEvent);
-          proc.once('exit', gone);
-          if (!proc.running) { gone(); return; }
-          void proc.request({ cmd: 'export_pdf', out }).then(reply => {
-            if (settled) return;
-            if (proc !== this.proc) { gone(); return; }
-            if (reply.reply !== 'export_pdf') {
-              finish(undefined, new Error(reply.reply === 'error' ? reply.message : 'unexpected reply'));
-              return;
-            }
-            id = reply.job_id;
-            const completed = early.get(id);
-            early.clear();
-            if (completed) finish(completed);
-          }, error => finish(undefined, error));
-        });
-      },
+      () => pending,
     );
     if (!result) {
       void vscode.window.showWarningMessage('The engine stopped before the export finished. Start the preview and export again.');
@@ -893,7 +1001,10 @@ export class Session implements vscode.Disposable {
     }
     const where = path.relative(vscode.workspace.getWorkspaceFolder(vscode.Uri.file(out))?.uri.fsPath ?? path.dirname(out), out) || out;
     if (result.status.state === 'Failed' || !result.path) {
-      void vscode.window.showErrorMessage('Export failed: LaTeX did not produce a PDF.', 'Show Problems', 'Show Log').then((pick) => {
+      const reason = result.status.state === 'CompiledWithErrors'
+        ? `${where} was not replaced because LaTeX reported ${result.status.count} error(s).`
+        : result.status.state === 'Failed' ? 'LaTeX did not produce a usable PDF.' : `Could not write ${where}.`;
+      void vscode.window.showErrorMessage(`Export failed. ${reason}`, 'Show Problems', 'Show Log').then((pick) => {
         if (pick === 'Show Problems') void vscode.commands.executeCommand('workbench.actions.view.problems');
         if (pick === 'Show Log') this.log.show(true);
       });
@@ -980,9 +1091,10 @@ export class Session implements vscode.Disposable {
       // A displayed line was deleted, split or has an unacknowledged edit. Do not silently
       // substitute the old byte-ratio estimate; the next live result supplies fresh anchors.
       if (line === undefined) return false;
-      const uri = vscode.Uri.file(path.join(this.projectRoot, source.file));
+      const uri = vscode.Uri.file(this.sourcePath(source.file));
       let doc: vscode.TextDocument;
       this.openingSourceFiles.add(source.file);
+      if (source.file !== this.mainRel) this.trackProjectSources();
       try { doc = await vscode.workspace.openTextDocument(uri); } catch { return false; }
       finally { this.openingSourceFiles.delete(source.file); }
       // Opening an included file can send set_document. Recheck after that asynchronous
@@ -1108,6 +1220,33 @@ export class Session implements vscode.Disposable {
 }
 
 const INPUT_EXTS = /\.(bib|sty|cls|bst|bbx|cbx|lbx|cfg|def|clo|ldf|png|jpe?g|gif|eps|pdf|svg|csv|dat|lua)$/i;
+const LOCAL_TEX_SUPPORT = /\.(sty|cls|bbx|cbx|lbx|cfg|def|clo|ldf|lua|code\.tex)$/i;
+
+// Err toward tracking all sources for dynamic inputs. Check raw text, including
+// comments, so removing a distant '%' cannot silently activate an ignored input.
+const TEX_INPUT = /\.tex\b|\^\^|\\@{0,2}(?:[a-z@]*input|include(?!graphics)|subfile|(?:sub)?import|subincludefrom|IfFileExists|openin|csname|catcode|directlua|ExplSyntaxOn|file_|ior_|use(?:tikz|pgf(?:plots)?|gd)library|usepgfmodule|CatchFileE?def)/i;
+
+// An installed class or package can hide \input behind any command name.
+// Only filter siblings for familiar providers with literal names.
+const STANDALONE_CLASSES = new Set(['article', 'report', 'book', 'amsart', 'amsbook']);
+const STANDALONE_PACKAGES = new Set([
+  'amsmath', 'amsfonts', 'amssymb', 'amsthm', 'mathtools', 'mathrsfs', 'mathalpha', 'esint',
+  'babel', 'microtype', 'geometry', 'enumitem', 'hyperref', 'graphicx', 'color', 'xcolor', 'bm', 'cleveref',
+]);
+
+function standaloneBodyStart(text: string): number | undefined {
+  const begin = '\\begin{document}';
+  const start = text.indexOf(begin);
+  if (start < 0 || !text.includes('\\documentclass') || TEX_INPUT.test(text)) return undefined;
+  const providers = /\\(documentclass|usepackage|RequirePackage|LoadClass)(?:\s*(?:\[[^\]\\%]*\]\s*)?\{([\w., -]+)\})?/g;
+  for (const [, kind, names] of text.matchAll(providers)) {
+    if (!names) return undefined;
+    if (kind === 'documentclass' || kind === 'LoadClass') {
+      if (!STANDALONE_CLASSES.has(names.trim())) return undefined;
+    } else if (!names.split(',').every(name => STANDALONE_PACKAGES.has(name.trim()))) return undefined;
+  }
+  return start + begin.length;
+}
 
 /** Whether a changed file can affect the compiled document. A PDF with the same name as a
  * .tex file next to it is another tool's output, not an \includegraphics input. */

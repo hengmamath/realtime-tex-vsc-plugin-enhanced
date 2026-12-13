@@ -39,14 +39,25 @@ pub(super) fn leak_resolved(layout: &LayoutStore, id: ParaId, names: &[String]) 
 }
 
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(1);
-/// Initial failure plus two attempts on changed text, across layouts and successful edits.
+/// Initial failure plus two attempts on changed text before a clean capture is required.
 const RECOVERY_FAILURE_LIMIT: usize = 3;
+/// Bound memory without ever evicting a known crash and replaying it in this preamble.
+const RECOVERY_HISTORY_LIMIT: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecoveryGate {
     Ready,
     Wait(Duration),
     Blocked(&'static str),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum RecoveryState {
+    #[default]
+    Active,
+    AwaitingCapture,
+    Trial,
+    Exhausted,
 }
 
 /// Failed content is never repeated automatically. Changed content gets a bounded chance on
@@ -57,23 +68,35 @@ pub(super) struct CrashRecovery {
     failed_hashes: Vec<u64>,
     /// Probes compile an older layout snapshot, not the current request's content.
     failed_probe_hashes: Vec<u64>,
+    state: RecoveryState,
     retry_after: Option<Instant>,
     diagnostic_pending: bool,
 }
 
 impl CrashRecovery {
     pub fn failed(&mut self, hash: u64, now: Instant) {
-        if !self.failed_hashes.contains(&hash) && self.failures() < RECOVERY_FAILURE_LIMIT {
+        if !self.failed_hashes.contains(&hash) && self.failures() < RECOVERY_HISTORY_LIMIT {
             self.failed_hashes.push(hash);
         }
-        self.retry_after = Some(now + RECOVERY_COOLDOWN);
+        self.crashed(now);
     }
 
     pub fn failed_probe(&mut self, hash: u64, now: Instant) {
-        if !self.failed_probe_hashes.contains(&hash) && self.failures() < RECOVERY_FAILURE_LIMIT {
+        if !self.failed_probe_hashes.contains(&hash) && self.failures() < RECOVERY_HISTORY_LIMIT {
             self.failed_probe_hashes.push(hash);
         }
+        self.crashed(now);
+    }
+
+    fn crashed(&mut self, now: Instant) {
         self.retry_after = Some(now + RECOVERY_COOLDOWN);
+        if self.failures() >= RECOVERY_HISTORY_LIMIT
+            || matches!(self.state, RecoveryState::Trial | RecoveryState::Exhausted)
+        {
+            self.state = RecoveryState::Exhausted;
+        } else if self.failures() >= RECOVERY_FAILURE_LIMIT {
+            self.state = RecoveryState::AwaitingCapture;
+        }
     }
 
     fn failures(&self) -> usize {
@@ -95,7 +118,10 @@ impl CrashRecovery {
     }
 
     fn budget_gate(&self, now: Instant) -> RecoveryGate {
-        if self.failures() >= RECOVERY_FAILURE_LIMIT {
+        if self.state == RecoveryState::AwaitingCapture {
+            return RecoveryGate::Blocked("EngineFailed: automatic recovery attempts are exhausted; a successful full compile of a corrected paragraph allows one more live retry");
+        }
+        if self.state == RecoveryState::Exhausted {
             return RecoveryGate::Blocked("EngineFailed: automatic recovery attempts are exhausted; this paragraph stays on the full compile until the preamble changes");
         }
         match self
@@ -107,9 +133,12 @@ impl CrashRecovery {
         }
     }
 
-    /// A clean replacement result clears the failure diagnostic, but does not forgive
-    /// failed hashes or replenish the automatic retry budget.
+    /// Only a real clean live result can end a trial. Later crashes will still need a
+    /// corrected full capture and all previous failed hashes stay blocked.
     pub fn succeeded(&mut self) -> bool {
+        if self.state == RecoveryState::Trial {
+            self.state = RecoveryState::Active;
+        }
         std::mem::take(&mut self.diagnostic_pending)
     }
 
@@ -347,11 +376,28 @@ impl LiveUnits {
         }
     }
 
-    /// Re-enable normal routing after a successful, current full pass captured the correction.
-    pub fn clear_resolved_leaks(&mut self, layout: &LayoutStore) {
+    /// Called during layout installation while the current files are still locked.
+    pub fn on_clean_capture(&mut self, layout: &LayoutStore, files: &BTreeMap<String, FileBuf>) {
+        if !layout.clean_final_capture {
+            return;
+        }
         for (id, unit) in &mut self.0 {
             if unit.leak.as_ref().is_some_and(|names| leak_resolved(layout, *id, names)) {
                 unit.leak = None;
+            }
+            let Some(recovery) = &mut unit.recovery else { continue };
+            if recovery.state != RecoveryState::AwaitingCapture || layout.unit(*id).is_none() {
+                continue;
+            }
+            let Some(snapshot) = layout.snapshot_span(*id) else { continue };
+            // Live requests hash the raw span. Probes hash fast_source, which trims newlines
+            // and may add a trailing group for an input file.
+            let Some(span) = files.get(&snapshot.file).and_then(|fb| fb.span(*id)) else { continue };
+            if !snapshot.unfinished
+                && !recovery.failed_hashes.contains(&span.hash)
+                && !recovery.failed_probe_hashes.contains(&crate::document::hash_str(&snapshot.text))
+            {
+                recovery.state = RecoveryState::Trial;
             }
         }
     }
@@ -520,6 +566,106 @@ mod tests {
         ));
         live.on_preamble_change();
         assert!(live.recovery_ready(id, 99, now));
+    }
+
+    fn capture(text: &str, captured: bool) -> (LayoutStore, BTreeMap<String, FileBuf>) {
+        use crate::capture::{CaptureJson, CaptureResult, CapturedUnit};
+        let fb = FileBuf::new(text, &mut IdAllocator(0), 1);
+        let spans = crate::layout::snapshot_spans_of(&fb, "main.tex", &Policy::default(), false);
+        let units = if captured {
+            vec![CapturedUnit { uid: 1, begin_line: 1, kind: "par".into(), ..Default::default() }]
+        } else {
+            vec![]
+        };
+        let cap = CaptureResult {
+            out_dir: PathBuf::new(), jobname: "main".into(),
+            json: CaptureJson { units, ..Default::default() },
+            pdf: PathBuf::new(), log: PathBuf::new(), wall: Duration::ZERO, exit_ok: true,
+        };
+        let mut layout = LayoutStore::default();
+        layout.install(&cap, spans, 1).unwrap();
+        layout.clean_final_capture = true;
+        (layout, BTreeMap::from([("main.tex".into(), fb)]))
+    }
+
+    #[test]
+    fn recovery_requires_a_clean_current_capture_of_changed_complete_source() {
+        use crate::document::hash_str;
+        let now = Instant::now();
+        let later = now + RECOVERY_COOLDOWN;
+        let id = ParaId(1);
+        let mut live = LiveUnits::default();
+        let r = live.unit(id).recovery.get_or_insert_default();
+        r.failed(hash_str("Failed source.\n"), now);
+        r.failed_probe(hash_str("Failed probe."), now);
+        r.failed(3, now);
+        for (text, captured) in [
+            ("Failed source.\n", true), // snapshot text omits the newline in the source hash
+            ("Failed probe.\n", true),
+            ("Unfinished $x\n", true),
+            ("Not captured.\n", false),
+        ] {
+            let (layout, files) = capture(text, captured);
+            live.on_clean_capture(&layout, &files);
+            assert!(matches!(live.recovery_gate(id, 4, later), RecoveryGate::Blocked(_)), "{text}");
+        }
+        let (mut layout, files) = capture("Corrected.\n", true);
+        layout.clean_final_capture = false;
+        live.on_clean_capture(&layout, &files);
+        assert!(matches!(live.recovery_gate(id, 4, later), RecoveryGate::Blocked(_)));
+        layout.clean_final_capture = true;
+        live.on_clean_capture(&layout, &files);
+        assert_eq!(live.recovery_gate(id, 4, now), RecoveryGate::Wait(RECOVERY_COOLDOWN));
+        assert!(live.recovery_ready(id, 4, later));
+        assert_eq!(live.probe_recovery_gate(id, 4, later), RecoveryGate::Ready);
+        assert!(matches!(live.recovery_gate(id, hash_str("Failed source.\n"), later), RecoveryGate::Blocked(_)));
+        assert!(matches!(live.probe_recovery_gate(id, hash_str("Failed probe."), later), RecoveryGate::Blocked(_)));
+    }
+
+    #[test]
+    fn recovery_requires_a_successful_live_result_before_another_trial() {
+        let now = Instant::now();
+        let later = now + RECOVERY_COOLDOWN;
+        let id = ParaId(1);
+        let mut live = LiveUnits::default();
+        let (layout, files) = capture("Corrected.\n", true);
+        let r = live.unit(id).recovery.get_or_insert_default();
+        for hash in 1..=3 {
+            r.failed(hash, now);
+        }
+        live.on_clean_capture(&layout, &files);
+        let r = live.unit(id).recovery.as_mut().unwrap();
+        r.succeeded();
+        r.failed(4, now);
+        assert!(!live.recovery_ready(id, 5, later));
+        live.on_clean_capture(&layout, &files);
+        assert!(live.recovery_ready(id, 5, later));
+        live.unit(id).recovery.as_mut().unwrap().failed_probe(5, now);
+        live.on_clean_capture(&layout, &files);
+        assert!(!live.recovery_ready(id, 6, later), "repeated layouts cannot unlock a failed trial");
+        live.on_preamble_change();
+        assert!(live.recovery_ready(id, 6, later));
+    }
+
+    #[test]
+    fn recovery_stops_at_the_history_limit_without_evicting_an_old_failure() {
+        let mut now = Instant::now();
+        let id = ParaId(1);
+        let mut live = LiveUnits::default();
+        let (layout, files) = capture("Corrected.\n", true);
+        for hash in 1..=RECOVERY_HISTORY_LIMIT as u64 {
+            assert!(live.recovery_ready(id, hash, now));
+            live.unit(id).recovery.get_or_insert_default().failed(hash, now);
+            now += RECOVERY_COOLDOWN;
+            live.on_clean_capture(&layout, &files);
+            if live.recovery_ready(id, 99, now) {
+                live.unit(id).recovery.as_mut().unwrap().succeeded();
+            }
+        }
+        assert!(!live.recovery_ready(id, 99, now));
+        let r = live.get(id).unwrap().recovery.as_ref().unwrap();
+        assert_eq!(r.failures(), RECOVERY_HISTORY_LIMIT);
+        assert!(r.failed_hashes.contains(&1));
     }
 
     #[test]

@@ -35,7 +35,8 @@ function harness(t, project = '/synthetic', buildDir = path.join(project, 'build
     leases.push(lease);
     return lease;
   } };
-  const io = { ...fs.promises, readFileSync: fs.readFileSync, mkdir: async () => undefined };
+  const io = { ...fs.promises, readFileSync: fs.readFileSync, mkdir: async () => undefined,
+    readdir: async () => [] };
   const config = { buildDirFor: () => buildDir, managedBuildRoot: () => cacheRoot, debugDir: () => undefined,
     engineArgs: () => [], processEnv: () => ({}), resolveServer: () => ({ path: '/fake/rtex', version: 'test' }),
     exportPathFor: () => path.join(project, 'export.pdf') };
@@ -69,7 +70,8 @@ function harness(t, project = '/synthetic', buildDir = path.join(project, 'build
   vscode.workspace.createFileSystemWatcher = () => {
     const watcher = { disposed: false, dispose() { this.disposed = true; },
       onDidChange(fn) { this.change = fn; return { dispose() {} }; },
-      onDidCreate() { return { dispose() {} }; }, onDidDelete() { return { dispose() {} }; } };
+      onDidCreate(fn) { this.create = fn; return { dispose() {} }; },
+      onDidDelete(fn) { this.delete = fn; return { dispose() {} }; } };
     watchers.push(watcher);
     return watcher;
   };
@@ -133,6 +135,232 @@ test('custom build locations do not acquire managed-cache protection', async t =
 const layout = { event: 'LayoutUpdate', versions: { layout_version: 1 }, pages_total: 1,
   pages_changed: [{ page: 1, dl: { fonts: {}, lines: [], other: [], flags: [] } }], placements: [],
   eligible_paragraphs: [], convergence: { state: 'Converged' }, compile: { state: 'Ok' }, source_revision: 1, wall_ms: 1 };
+
+const standalone = '\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\nExample.\n\\end{document}\n';
+function editor(h, rel, text, isDirty = false) {
+  const fileName = path.join(h.session.projectRoot, rel);
+  const doc = { fileName, uri: h.vscode.Uri.file(fileName), isDirty, isClosed: false, getText: () => text,
+    get lineCount() { return text.split('\n').length; },
+    lineAt: () => ({ range: { end: {} } }), offsetAt: () => text.length,
+    insert(at, addition) {
+      text = text.slice(0, at) + addition + text.slice(at);
+      doc.isDirty = true;
+      h.session.onDidChangeDocument({ document: doc, contentChanges: [{ rangeOffset: at, rangeLength: 0, text: addition }] });
+    } };
+  h.vscode.workspace.textDocuments.push(doc);
+  h.session.onDidOpenDocument(doc);
+  return doc;
+}
+
+test('a standalone main ignores unrelated TeX buffers and disk events throughout their lifecycle', async t => {
+  const h = harness(t);
+  const sibling = editor(h, 'other.tex', 'older draft', true);
+  const disk = standalone.replace('{article}', '[11pt,reqno]{amsart}')
+    .replace('{amsmath}', '{amsmath, amssymb, mathtools}\n\\usepackage[dvipsnames]{xcolor}');
+  const main = editor(h, 'main.tex', disk);
+  h.io.readFileSync = () => disk;
+  const reads = [];
+  h.io.readFile = async file => { reads.push(file); return 'latest disk text'; };
+  h.io.stat = async () => ({ isDirectory: () => false, mtimeMs: Date.now() + 1000 });
+  await h.session.start();
+  const proc = h.processes[0];
+  proc.emit('event', layout);
+  sibling.insert(0, 'unrelated ');
+  sibling.isClosed = true;
+  h.vscode.workspace.textDocuments.splice(0, 1);
+  await h.session.onDidCloseDocument(sibling);
+  for (const event of ['create', 'change', 'delete']) await h.watchers[0][event](sibling.uri);
+  editor(h, 'other.tex', 'reopened document').insert(0, 'still unrelated ');
+  assert.deepEqual(proc.commands.map(({ command }) => command.cmd), []);
+  assert.deepEqual(reads, [], 'the watcher should skip unrelated source reads');
+  main.insert(disk.indexOf('Example'), 'Edited ');
+  assert.deepEqual(proc.commands.map(({ command }) => [command.cmd, command.path]), [['edit', 'main.tex']]);
+});
+
+test('bm and cleveref in standalone papers do not make neighbouring drafts trigger full layouts', async t => {
+  for (const packages of ['amsmath,amsthm,bm', 'amsmath,amsthm,cleveref', 'bm, cleveref']) {
+    const h = harness(t);
+    const disk = standalone.replace('amsmath', packages);
+    h.io.readFileSync = () => disk;
+    const main = editor(h, 'main.tex', disk);
+    await h.session.start();
+    const draft = editor(h, 'draft.tex', 'Independent notes.');
+    draft.insert(0, 'Latest ');
+    assert.equal(h.processes[0].commands.length, 0, packages);
+    main.insert(disk.indexOf('Example.'), '\\input{draft}');
+    assert.deepEqual(await commandsBeforeExport(h), [
+      ['set_document', 'draft.tex', 'Latest Independent notes.'], ['edit', 'main.tex', '\\input{draft}'],
+    ]);
+  }
+});
+
+const fileGet = '\\ExplSyntaxOn\\file_get:nnN{chapter}{}{\\l_tmpa_tl}\\tl_use:N\\l_tmpa_tl\\ExplSyntaxOff';
+
+test('new indirect inputs restore dirty editors before the initiating main edit', async t => {
+  for (const [at, addition] of [['\\usepackage', '\\usepackage{syntheticreader}\n'], ['Example.', fileGet]]) {
+    const h = harness(t);
+    h.io.readFileSync = () => standalone;
+    const main = editor(h, 'main.tex', standalone);
+    await h.session.start();
+    const chapter = editor(h, 'chapter.tex', 'dirty', true);
+    chapter.insert(0, 'latest ');
+    const proc = h.processes[0];
+    assert.equal(proc.commands.length, 0);
+    main.insert(standalone.indexOf(at), addition);
+    assert.deepEqual(proc.commands.map(({ command }) => [command.cmd, command.path, command.text]),
+      [['set_document', 'chapter.tex', 'latest dirty'], ['edit', 'main.tex', addition]]);
+  }
+});
+
+async function commandsBeforeExport(h) {
+  const proc = h.processes[0];
+  const exporting = h.session.exportPdf();
+  await until(() => proc.commands.at(-1)?.command.cmd === 'export_pdf');
+  const commands = proc.commands.slice(0, -1).map(({ command }) => [command.cmd, command.path, command.text]);
+  proc.commands.at(-1).reply({ reply: 'export_pdf', job_id: 1 });
+  proc.emit('event', { event: 'PdfExported', job_id: 1, path: '/synthetic/export.pdf', status: { state: 'Ok' }, converged: true });
+  assert.equal(await exporting, '/synthetic/export.pdf');
+  return commands;
+}
+
+test('a newly typed input activates the latest unsaved sibling and incremental edits before export', async t => {
+  const h = harness(t);
+  const disk = standalone.replace('Example.', '\\inpu{chapter}');
+  h.io.readFileSync = () => disk;
+  const main = editor(h, 'main.tex', disk);
+  await h.session.start();
+  const proc = h.processes[0];
+  const chapter = editor(h, 'chapter.tex', 'unsaved draft', true);
+  chapter.insert(0, 'Latest ');
+  assert.equal(proc.commands.length, 0);
+  main.insert(disk.indexOf('{chapter}'), 't');
+  chapter.insert(0, 'New ');
+  assert.deepEqual(await commandsBeforeExport(h), [
+    ['set_document', 'chapter.tex', 'Latest unsaved draft'], ['edit', 'main.tex', 't'], ['edit', 'chapter.tex', 'New '],
+  ]);
+});
+
+for (const [name, disk] of [
+  ['doc', standalone.replace('amsmath', 'doc').replace('Example.', '\\DocInput{chapter}')],
+  ['expl3', standalone.replace('Example.', fileGet)],
+  ['external package', standalone.replace('{amsmath}', '[demo]{amsmath, syntheticreader}').replace('Example.', '\\readchapter{chapter}')],
+  ['external class', standalone.replace('article', 'syntheticbook').replace('Example.', '\\readchapter{chapter}')],
+]) {
+  test(name + ' keeps extensionless inputs synchronized on disk and before immediate export', async t => {
+    const h = harness(t);
+    h.io.readFileSync = () => disk;
+    editor(h, 'main.tex', disk);
+    await h.session.start();
+    h.io.stat = async () => ({ isDirectory: () => false, mtimeMs: Date.now() + 1000 });
+    h.io.readFile = async () => 'saved';
+    await h.watchers[0].change(h.vscode.Uri.file('/synthetic/chapter.tex'));
+    const chapter = editor(h, 'chapter.tex', 'dirty', true);
+    chapter.insert(0, 'latest ');
+    assert.deepEqual(await commandsBeforeExport(h), [
+      ['set_document', 'chapter.tex', 'saved'], ['set_document', 'chapter.tex', 'dirty'], ['edit', 'chapter.tex', 'latest '],
+    ]);
+  });
+}
+
+test('literal, nested and computed inputs keep editor and watcher synchronization', async t => {
+  for (const directive of ['\\input{chapter}', '\\input chapter', '\\include*{chapter}', '\\subfile{chapter}',
+    '\\input{\\jobname-part}', '\\import{dir/}{chapter}', '\\InputIfFileExists{chapter.tex}{}{}',
+    '\\@input{chapter}', '\\csname input\\endcsname{chapter}', '\\includestandalone{chapter}', '\\inputminted{tex}{chapter}',
+    '\\usetikzlibrary{chapter}', '\\usepgflibrary{chapter}', '\\usepgfplotslibrary{chapter}',
+    '\\CatchFileDef{\\text}{chapter}{}', '\\CatchFileEdef{\\text}{chapter}{}']) {
+    const h = harness(t);
+    const disk = standalone.replace('Example.', directive);
+    h.io.readFileSync = () => disk;
+    const chapter = editor(h, 'chapter.tex', '\\input{nested}', true);
+    editor(h, 'main.tex', disk);
+    await h.session.start();
+    chapter.insert(0, 'New ');
+    h.io.stat = async () => ({ isDirectory: () => false, mtimeMs: Date.now() + 1000 });
+    h.io.readFile = async () => 'changed nested source';
+    await h.watchers[0].change(h.vscode.Uri.file('/synthetic/nested.tex'));
+    assert.deepEqual(h.processes[0].commands.map(({ command }) => [command.cmd, command.path]),
+      [['set_document', 'chapter.tex'], ['edit', 'chapter.tex'], ['set_document', 'nested.tex']], directive);
+  }
+});
+
+test('local .code.tex libraries restore open editor buffers on startup, creation and deletion', async t => {
+  const name = 'tikzlibrarylocal.code.tex';
+  for (const event of ['startup', 'create', 'delete']) {
+    const h = harness(t);
+    h.io.readFileSync = () => standalone;
+    if (event === 'startup') h.io.readdir = async () => [name];
+    const chapter = editor(h, 'chapter.tex', 'Unsaved chapter', true);
+    await h.session.start();
+    const proc = h.processes[0];
+    if (event !== 'startup') {
+      assert.equal(proc.commands.length, 0);
+      const missing = async () => { throw Object.assign(new Error('deleted library'), { code: 'ENOENT' }); };
+      h.io.stat = event === 'delete' ? missing : async () => ({ isDirectory: () => false, mtimeMs: Date.now() + 1000 });
+      h.io.readFile = event === 'delete' ? missing : async () => '\\input{chapter}';
+      await h.watchers[0][event](h.vscode.Uri.file('/synthetic/' + name));
+    }
+    assert.equal(proc.commands[0]?.command.text, chapter.getText(), event);
+    if (event !== 'startup') {
+      assert.equal(proc.commands[1].command.path, name);
+      assert.equal(proc.commands[1].command.cmd, event === 'delete' ? 'remove_document' : 'set_document');
+    }
+  }
+});
+
+test('both the startup disk main and a dirty main can require other sources', async t => {
+  const withInput = standalone.replace('Example.', '\\input{chapter}');
+  for (const [disk, unsaved] of [[standalone, withInput], [withInput, standalone]]) {
+    const h = harness(t);
+    h.io.readFileSync = () => disk;
+    editor(h, 'chapter.tex', 'Latest chapter', true);
+    editor(h, 'main.tex', unsaved, true);
+    await h.session.start();
+    assert.deepEqual(h.processes[0].commands.map(({ command }) => [command.path, command.text]),
+      [['chapter.tex', 'Latest chapter'], ['main.tex', unsaved]]);
+  }
+});
+
+test('a local package or a closed main gaining an input restores open buffers until restart', async t => {
+  for (const file of ['main.tex', 'amsmath.sty']) {
+    const h = harness(t);
+    h.io.readFileSync = () => standalone;
+    const chapter = editor(h, 'chapter.tex', 'Unsaved', true);
+    await h.session.start();
+    const proc = h.processes[0];
+    assert.equal(proc.commands.length, 0);
+    h.io.stat = async () => ({ isDirectory: () => false, mtimeMs: Date.now() + 1000 });
+    h.io.readFile = async () => standalone.replace('Example.', '\\input{chapter}');
+    await h.watchers[0].change(h.vscode.Uri.file('/synthetic/' + file));
+    assert.equal(proc.commands[0].command.path, 'chapter.tex');
+    assert.equal(proc.commands[0].command.text, chapter.getText());
+    chapter.insert(0, 'Latest ');
+    assert.equal(proc.commands.at(-1).command.cmd, 'edit');
+    await h.session.restart();
+    assert.equal(h.processes[1].commands.length, 0);
+    h.io.readdir = async () => ['article.cls'];
+    await h.session.restart();
+    assert.equal(h.processes[2].commands[0].command.text, chapter.getText());
+  }
+});
+
+test('a failed disk pass cannot replace startup while a newer editor snapshot compiles', async t => {
+  const h = harness(t);
+  editor(h, 'main.tex', standalone, true);
+  const screens = [];
+  h.session.onScreen(screen => screens.push(screen.screen));
+  await h.session.start();
+  const proc = h.processes[0];
+  proc.commands.find(c => c.command.cmd === 'set_document').reply({
+    reply: 'set_document', result: { routed: 'preamble', reasons: [], source_revision: 2 },
+  });
+  const failed = { ...layout, compile: { state: 'Failed' }, pages_total: 0, pages_changed: [] };
+  proc.emit('event', { ...failed, source_revision: 1 });
+  assert.equal(screens.includes('error'), false);
+  assert.equal(h.session.status.pending, true);
+  proc.emit('event', { ...failed, source_revision: 2 });
+  assert.equal(screens.at(-1), 'error');
+  assert.equal(h.session.status.pending, false);
+});
 
 test('accepted layouts bind their own PDF snapshot through pending and failed passes', async t => {
   const h = harness(t);
@@ -637,6 +865,23 @@ test('exports observe completion before or in the same turn as acknowledgements 
   assert.equal(proc.listenerCount('event'), listeners, 'all temporary listeners must be released');
 });
 
+test('export is submitted before later edits and reports a protected previous PDF', async t => {
+  const h = harness(t);
+  await h.session.start();
+  let error;
+  h.vscode.window.showErrorMessage = async message => { error = message; };
+  h.vscode.window.withProgress = async (_, task) => { await tick(); return task(); };
+  const proc = h.processes[0];
+  const pending = h.session.exportPdf();
+  const request = proc.commands.at(-1);
+  assert.equal(request?.command.cmd, 'export_pdf');
+  request.reply({ reply: 'export_pdf', job_id: 1 });
+  proc.emit('event', { event: 'PdfExported', job_id: 1, path: null,
+    status: { state: 'CompiledWithErrors', count: 2 }, converged: false, passes: 1 });
+  assert.equal(await pending, undefined);
+  assert.match(error, /not replaced.*2 error/);
+});
+
 test('export failure and engine exit before acknowledgement release their listeners', async t => {
   const h = harness(t);
   await h.session.start();
@@ -977,4 +1222,123 @@ test('overlapping watcher reads for different files remain independent', async t
     [['second.tex', 'second file'], ['first.tex', 'first file']]);
   assert.equal(h.session.diskTexts.get('first.tex'), 'first file');
   assert.equal(h.session.diskTexts.get('second.tex'), 'second file');
+});
+
+test('literal parent inputs use the current sibling editor without expanding the snapshot root', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rtex-shared-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const book = path.join(dir, 'book');
+  fs.mkdirSync(book);
+  fs.mkdirSync(path.join(dir, 'parts'));
+  fs.mkdirSync(path.join(book, 'p0'));
+  const h = harness(t, book);
+  const main = standalone.replace('Example.', 'Head. \\input{../parts/unit}\nTail.');
+  fs.writeFileSync(h.session.mainFile, main);
+  const chapter = editor(h, '../parts/unit.tex', 'draft', true);
+  const other = editor(h, '../parts/other.tex', 'unrelated', true);
+  fs.writeFileSync(chapter.fileName, 'disk');
+  const doc = editor(h, 'main.tex', main);
+  await h.session.start();
+  const alias = h.session.relPath(chapter);
+  assert.equal(h.session.projectRoot, book);
+  assert.equal(h.session.relPath(other), undefined);
+  assert.ok(alias && !alias.includes('..') && !alias.startsWith('p0/'));
+  const cmds = h.processes[0].commands.map(e => e.command);
+  assert.equal(cmds.find(c => c.path === alias)?.text, 'draft');
+  const mapped = cmds.find(c => c.path === 'main.tex')?.text;
+  assert.equal(mapped, main.replace('../parts/unit', alias.slice(0, -4)));
+  assert.equal(mapped.length, main.length);
+  doc.insert(main.indexOf('Tail'), 'New ');
+  chapter.insert(0, 'Current ');
+  const edits = h.processes[0].commands.filter(e => e.command.cmd === 'edit').map(e => e.command);
+  assert.deepEqual(edits.map(c => [c.path, c.start]), [['main.tex', main.indexOf('Tail')], [alias, 0]]);
+  // An untouched shared chapter must not turn two keystrokes into a full document reset.
+  const at = doc.getText().indexOf('New Tail');
+  const pair = [at + 4, at].map(rangeOffset => ({ rangeOffset, rangeLength: 0, text: 'X' }));
+  const next = doc.getText().replace('New Tail', 'XNew XTail');
+  doc.offsetAt = () => next.length;
+  doc.getText = () => next;
+  h.session.onDidChangeDocument({ document: doc, contentChanges: pair });
+  assert.deepEqual(h.processes[0].commands.slice(-2).map(({ command }) => [command.cmd, command.start]),
+    [['edit', at + 4], ['edit', at]]);
+  assert.equal(fs.readFileSync(chapter.fileName, 'utf8'), 'disk');
+});
+
+test('a shared chapter uses the on-disk spelling when input capitalization differs', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rtex-capital-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const book = path.join(dir, 'book');
+  fs.mkdirSync(book);
+  fs.mkdirSync(path.join(dir, 'parts'));
+  const h = harness(t, book);
+  const main = standalone.replace('Example.', '\\input{../PARTS/unit}');
+  fs.writeFileSync(h.session.mainFile, main);
+  editor(h, 'main.tex', main);
+  const chapter = editor(h, '../parts/Unit.tex', 'draft', true);
+  fs.writeFileSync(chapter.fileName, 'disk');
+  await h.session.start();
+  const alias = h.session.relPath(chapter);
+  if (!fs.existsSync(path.join(dir, 'PARTS', 'unit.tex'))) {
+    assert.equal(alias, undefined, 'a different path on a case-sensitive volume must stay separate');
+    return;
+  }
+  assert.ok(alias);
+  const commands = h.processes[0].commands;
+  assert.equal(commands.find(e => e.command.path === alias)?.command.text, 'draft');
+  chapter.insert(0, 'new ');
+  assert.equal(commands.at(-1).command.path, alias);
+  assert.equal(commands.at(-1).command.cmd, 'edit');
+});
+
+test('parent references never request unrelated, commented, symlinked or untrusted inputs', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rtex-shared-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const book = path.join(dir, 'book');
+  fs.mkdirSync(book);
+  fs.writeFileSync(path.join(dir, 'secret.tex'), 'private');
+  fs.symlinkSync(path.join(dir, 'secret.tex'), path.join(dir, 'alias.tex'));
+  for (const trusted of [false, true]) {
+    const h = harness(t, book);
+    h.vscode.workspace.isTrusted = trusted;
+    const main = standalone.replace('Example.', trusted
+      ? ['verbatim', 'lstlisting', 'minted'].map(env => '\\begin{' + env + '}\n\\input{../secret}\n\\end{' + env + '}\n').join('') +
+        '% \\input{../secret}\n\\input{../alias}\n\\input{../../secret}\n\\input{../notes.bib}' : '\\input{../secret}');
+    fs.writeFileSync(h.session.mainFile, main);
+    editor(h, 'main.tex', main);
+    await h.session.start();
+    assert.equal(h.processes[0].commands.some(e => e.command.path !== 'main.tex'), false);
+  }
+});
+
+test('a newly referenced sibling is watched only by name and survives deletion and recreation', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rtex-shared-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const book = path.join(dir, 'book');
+  fs.mkdirSync(book);
+  fs.mkdirSync(path.join(dir, 'parts'));
+  const h = harness(t, book);
+  const file = path.join(dir, 'parts', 'unit.tex');
+  const uri = h.vscode.Uri.file(file);
+  fs.writeFileSync(h.session.mainFile, standalone);
+  const main = editor(h, 'main.tex', standalone);
+  await h.session.start();
+  main.insert(standalone.indexOf('Example.'), '\\input{../parts/unit}');
+  const watcher = h.watchers.at(-1);
+  const commands = h.processes[0].commands;
+  const mapped = commands.at(-1).command.text;
+  const alias = mapped.match(/input\{(\w+\/parts\/unit)\}/)?.[1] + '.tex';
+  assert.ok(alias.endsWith('/unit.tex'));
+  commands.length = 0;
+  fs.writeFileSync(file, 'first');
+  await watcher.create(uri);
+  fs.unlinkSync(file);
+  await watcher.delete(uri);
+  fs.writeFileSync(file, 'again');
+  fs.utimesSync(file, new Date(0), new Date(0));
+  await watcher.create(uri);
+  assert.deepEqual(commands.map(({ command }) => [command.path, command.cmd, command.text]),
+    [[alias, 'set_document', 'first'], [alias, 'remove_document', undefined], [alias, 'set_document', 'again']]);
+  main.insert(standalone.indexOf('Example.'), '%');
+  assert.equal(watcher.disposed, true);
+  assert.equal(h.session.relPath(editor(h, '../parts/unit.tex', 'independent')), undefined);
 });

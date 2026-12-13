@@ -278,6 +278,16 @@ impl LayoutStore {
         snapshot: Vec<SnapshotSpan>,
         snapshot_revision: Revision,
     ) -> anyhow::Result<Vec<i64>> {
+        self.install_with_aliases(cap, snapshot, snapshot_revision, &HashMap::new())
+    }
+
+    pub(crate) fn install_with_aliases(
+        &mut self,
+        cap: &CaptureResult,
+        snapshot: Vec<SnapshotSpan>,
+        snapshot_revision: Revision,
+        aliases: &HashMap<&str, &str>,
+    ) -> anyhow::Result<Vec<i64>> {
         self.layout_version += 1;
         self.context_revision += 1;
         self.snapshot_revision = snapshot_revision;
@@ -289,7 +299,8 @@ impl LayoutStore {
         for u in &cap.json.units {
             let file = u.file.clone().unwrap_or_else(|| "./main.tex".into());
             let file = crate::paths::key(&file);
-            let file = file.trim_start_matches("./").to_string();
+            let file = file.trim_start_matches("./");
+            let file = aliases.get(file).copied().unwrap_or(file);
             let mut span = None;
             for s in &snapshot {
                 if s.file == file && u.begin_line >= s.first_line && u.begin_line <= s.last_line {
@@ -465,10 +476,17 @@ impl LayoutStore {
             let mut dl = cap.page(n)?;
             normalize_source_anchors(
                 &mut dl,
-                snapshot.iter().map(|s| s.file.as_str()),
+                snapshot.iter().map(|s| s.file.as_str()).chain(aliases.keys().copied()),
                 cap.json.source_root.as_deref().map(std::path::Path::new),
                 None,
             );
+            if !aliases.is_empty() {
+                for anchor in dl.lines.iter_mut().flat_map(|l| &mut l.source_anchors) {
+                    if let Some(key) = aliases.get(anchor.file.as_str()) {
+                        anchor.file = (*key).to_owned();
+                    }
+                }
+            }
             // Anchors can change while the ink is identical (comments/newlines were edited).
             // Include those changes in delivery, but not the snapshot revision by itself.
             dl.source_revision = None;

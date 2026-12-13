@@ -4,7 +4,7 @@ use crate::background::{run_pass_timed, snapshot_dir, write_snapshot, BibTool, W
 use crate::document::{Edit, EditOutcome, FileBuf, IdAllocator, ParaId, Revision, Span, SpanKind};
 use crate::eligibility::{
     check_engine_unit, classify_source, classify_source_with, everypar_allowed, Policy, Reason,
-    UnitShape,
+    UnitShape, KeyChange,
 };
 use crate::engine::{FastServer, Response};
 use crate::layout::{EngineUnit, Fragment, LayoutStore, SnapshotSpan, RowBox};
@@ -414,7 +414,7 @@ struct Shared {
 enum BgCmd {
     /// Wakes the scheduler; `Shared::pass_wish` says what for.
     Pass,
-    Export(u64, PathBuf),
+    Export(u64, PathBuf, BTreeMap<String, String>),
     Quit,
 }
 
@@ -423,19 +423,40 @@ struct SemanticChange {
     revision: Revision,
     origin: ParaId,
     counters_changed: bool,
+    reference_base: Option<Revision>,
+}
+
+impl SemanticChange {
+    // A reference-only exception was checked when the request was routed.
+    // Re-route if another change arrived after that check.
+    fn invalidates(&self, snapshot: Revision, req: &FastRequest) -> bool {
+        self.revision > snapshot && self.origin != req.par_id
+            && (self.reference_base != Some(snapshot) || self.revision > req.versions.source_revision)
+    }
 }
 
 impl Shared {
     fn note_semantic_change(&self, rev: Revision, origin: ParaId, counters_changed: bool) {
+        self.record_change(rev, origin, counters_changed, None);
+    }
+
+    fn record_change(&self, rev: Revision, origin: ParaId, counters_changed: bool, reference_base: Option<Revision>) {
         let snapshot = self.layout.lock().snapshot_revision;
         let mut dirty = self.semantic_change.lock();
         match dirty.as_mut().filter(|change| change.revision > snapshot) {
             Some(change) => {
                 change.revision = change.revision.max(rev);
-                if change.origin != origin { change.origin = ParaId(0); }
+                if change.origin != origin {
+                    change.origin = ParaId(0);
+                    if change.reference_base != reference_base { change.reference_base = None; }
+                } else {
+                    // The new comparison is against the captured span, so a completed
+                    // reference can replace a speculative unfinished command.
+                    change.reference_base = reference_base.filter(|_| !change.counters_changed);
+                }
                 change.counters_changed |= counters_changed;
             }
-            None => *dirty = Some(SemanticChange { revision: rev, origin, counters_changed }),
+            None => *dirty = Some(SemanticChange { revision: rev, origin, counters_changed, reference_base }),
         }
     }
 
@@ -460,6 +481,15 @@ impl Shared {
     /// A background pass is needed: it runs once the writer pauses (`schedule`).
     fn need_pass(&self) {
         self.pass_wish.lock().need(Instant::now());
+        self.bg_signal.0.send(BgCmd::Pass).ok();
+    }
+
+    fn need_correction(&self) {
+        let cost = {
+            let samples = self.full_cost.lock();
+            samples.median().or_else(|| samples.latest()).unwrap_or_default()
+        };
+        self.pass_wish.lock().correct(Instant::now(), cost);
         self.bg_signal.0.send(BgCmd::Pass).ok();
     }
 
@@ -536,13 +566,29 @@ pub struct Session {
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+fn tracked_key<'a>(files: &'a BTreeMap<String, FileBuf>, rel: &'a str) -> &'a str {
+    if files.contains_key(rel) { return rel; }
+    files.iter().find(|(_, fb)| fb.aliases.iter().any(|name| name == rel))
+        .map_or(rel, |(name, _)| name.as_str())
+}
+
+fn input_keys(files: &BTreeMap<String, FileBuf>, mut names: std::collections::BTreeSet<String>)
+    -> std::collections::BTreeSet<String>
+{
+    for (name, fb) in files {
+        if fb.aliases.iter().any(|alias| names.contains(alias)) { names.insert(name.clone()); }
+    }
+    names
+}
+
 impl Session {
     pub fn open(cfg: SessionConfig) -> Result<Session> {
         let tl = TexLive::discover()?;
         let project_root = crate::paths::canonical(&cfg.project_root).context("project root")?;
+        let main_file = crate::document::disk_key(&project_root, &crate::paths::key(&cfg.main_file));
         let cfg = SessionConfig {
             project_root,
-            main_file: crate::paths::key(&cfg.main_file),
+            main_file,
             ..cfg
         };
         std::fs::create_dir_all(&cfg.build_dir)?;
@@ -576,11 +622,12 @@ impl Session {
             FileBuf::with_block_envs(&texts[&cfg.main_file], &mut ids, 1, envs.clone()),
         );
         for (name, text) in texts.iter().filter(|(n, _)| **n != cfg.main_file) {
-            files.insert(
-                name.clone(),
-                FileBuf::with_block_envs(text, &mut ids, 1, envs.clone()),
-            );
+            let key = crate::document::disk_key(&cfg.project_root, name);
+            files.entry(key.clone()).or_insert_with(||
+                FileBuf::with_block_envs(text, &mut ids, 1, envs.clone())).remember_name(&key, name);
         }
+        let preamble_inputs = input_keys(&files, preamble_inputs);
+        let inputted = input_keys(&files, crate::document::inputted_files(&texts));
         let (tx, rx) = unbounded();
         let shared = Arc::new(Shared {
             link: Mutex::new(EngineLink {
@@ -611,7 +658,7 @@ impl Session {
             tl,
             policy: Mutex::new(policy),
             preamble_inputs: Mutex::new(preamble_inputs),
-            inputted: Mutex::new(crate::document::inputted_files(&texts)),
+            inputted: Mutex::new(inputted),
             edit_counter: AtomicU64::new(0),
             live: Mutex::new(LiveUnits::default()),
             convergence: Mutex::new(None),
@@ -706,7 +753,8 @@ impl Session {
 
     pub fn document_text(&self, rel_path: &str) -> Option<String> {
         let key = self.rel_key(rel_path);
-        self.shared.files.lock().get(&key).map(|f| f.text.clone())
+        let files = self.shared.files.lock();
+        files.get(tracked_key(&files, &key)).map(|f| f.text.clone())
     }
 
     /// Probe compiles run so far (probe mode): a unit whose only vocabulary beyond the
@@ -717,24 +765,27 @@ impl Session {
 
     pub fn spans(&self, rel_path: &str) -> Vec<crate::document::Span> {
         let key = self.rel_key(rel_path);
-        self.shared
-            .files
-            .lock()
-            .get(&key)
+        let files = self.shared.files.lock();
+        files.get(tracked_key(&files, &key))
             .map(|f| f.spans.clone())
             .unwrap_or_default()
     }
 
     /// Replace a whole buffer. Treated as an edit covering the full text.
     pub fn set_document(&self, rel_path: &str, text: &str) -> Result<EditResult> {
-        let key = self.rel_key(rel_path);
-        let rel_path = key.as_str();
+        let spelling = self.rel_key(rel_path);
         let mut files = self.shared.files.lock();
-        let len = files.get(rel_path).map(|f| f.text.len());
+        let key = if files.contains_key(&spelling) { spelling.clone() }
+            else { crate::document::disk_key(&self.shared.cfg.project_root, &spelling) };
+        let rel_path = key.as_str();
+        let len = files.get_mut(rel_path).map(|f| {
+            f.remember_name(rel_path, &spelling);
+            f.text.len()
+        });
         if len.is_none() {
             let previous_preamble = effective_preamble(&texts_of(&files), &self.shared.cfg.main_file);
             let rev = self.shared.source_revision.fetch_add(1, Ordering::SeqCst) + 1;
-            let fb = FileBuf::with_block_envs(
+            let mut fb = FileBuf::with_block_envs(
                 text,
                 &mut self.shared.ids.lock(),
                 rev,
@@ -746,13 +797,14 @@ impl Session {
                     .cloned()
                     .collect(),
             );
+            fb.remember_name(rel_path, &spelling);
             files.insert(rel_path.to_string(), fb);
             drop(files);
             self.load_new_inputs();
             let preamble_changed = {
                 let files = self.shared.files.lock();
                 let texts = texts_of(&files);
-                *self.shared.inputted.lock() = crate::document::inputted_files(&texts);
+                *self.shared.inputted.lock() = input_keys(&files, crate::document::inputted_files(&texts));
                 previous_preamble != effective_preamble(&texts, &self.shared.cfg.main_file)
             };
             if preamble_changed {
@@ -789,8 +841,8 @@ impl Session {
             let texts = texts_of(&files);
             let preamble = effective_preamble(&texts, &self.shared.cfg.main_file);
             *self.shared.preamble_inputs.lock() =
-                preamble_input_set(&texts, &self.shared.cfg.main_file);
-            *self.shared.inputted.lock() = crate::document::inputted_files(&texts);
+                input_keys(&files, preamble_input_set(&texts, &self.shared.cfg.main_file));
+            *self.shared.inputted.lock() = input_keys(&files, crate::document::inputted_files(&texts));
             let mut policy = Policy::from_preamble(
                 &preamble,
                 &self.shared.cfg.trusted_macros,
@@ -833,6 +885,7 @@ impl Session {
         let key = self.rel_key(rel_path);
         let edit_id = self.shared.edit_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let mut files = self.shared.files.lock();
+        let key = tracked_key(&files, &key).to_owned();
         let removed = files.remove(&key);
         let rev = if removed.is_some() {
             self.shared.source_revision.fetch_add(1, Ordering::SeqCst) + 1
@@ -856,8 +909,7 @@ impl Session {
     }
 
     pub fn apply_edit(&self, rel_path: &str, edit: Edit) -> Result<EditResult> {
-        let key = self.rel_key(rel_path);
-        let rel_path = key.as_str();
+        let mut key = self.rel_key(rel_path);
         let t_start = Instant::now();
         let edit_id = self.shared.edit_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let is_setup = |text: &str| {
@@ -866,6 +918,8 @@ impl Session {
         };
         let (rev, mut outcome, setup_span, sound_before, removed_text, before_units) = {
             let mut files = self.shared.files.lock();
+            if !files.contains_key(&key) { key = tracked_key(&files, &key).to_owned(); }
+            let rel_path = key.as_str();
             let fb = files
                 .get_mut(rel_path)
                 .ok_or_else(|| anyhow!("unknown file {rel_path}"))?;
@@ -931,6 +985,7 @@ impl Session {
                 .any(|id| fb.span_text(*id).map(is_setup).unwrap_or(false));
             (rev, outcome, was_setup || now_setup, sound_before, removed_text, before_units)
         };
+        let rel_path = key.as_str();
         if setup_span || self.shared.preamble_inputs.lock().contains(rel_path) {
             outcome.preamble_changed = true;
         }
@@ -946,7 +1001,7 @@ impl Session {
             });
         }
         let t_seg = t_start.elapsed();
-        let (semantic_changed, semantic_complete) = {
+        let (effect, semantic_complete, origin, snapshot) = {
             let files = self.shared.files.lock();
             let layout = self.shared.layout.lock();
             let policy = self.shared.policy.lock();
@@ -960,12 +1015,26 @@ impl Session {
             let complete = !after.iter().any(|text| structurally_unfinished(text, &policy));
             // A split or merge preserves the aggregate keys, even though each half differs.
             let after = after.join("\n");
-            (crate::eligibility::semantic_keys_changed_with(&before, &after, &policy)
-                || crate::eligibility::new_unverified_vocabulary(&before, &after, &policy), complete)
+            let mut effect = crate::eligibility::key_change(&before, &after, &policy);
+            // A later correction to one survivor cannot retract another span's effects.
+            let origin = match outcome.touched.as_slice() {
+                [id] if outcome.added.is_empty() && outcome.removed.is_empty()
+                    && before_units.iter().all(|(before, _)| before == id) => *id,
+                _ => ParaId(0),
+            };
+            if effect == KeyChange::References && (before_units.is_empty()
+                || !layout.unit(origin).is_some_and(|u| u.captured.kind == "par" && u.advanced().is_empty()))
+            {
+                effect = KeyChange::Global;
+            }
+            if effect != KeyChange::Global && crate::eligibility::new_unverified_vocabulary(&before, &after, &policy) {
+                effect = KeyChange::Global;
+            }
+            (effect, complete, origin, layout.snapshot_revision)
         };
+        let semantic_changed = effect != KeyChange::None;
         if semantic_changed {
-            let origin = outcome.touched.first().or(outcome.added.first()).copied().unwrap_or(ParaId(0));
-            self.shared.note_semantic_change(rev, origin, false);
+            self.shared.record_change(rev, origin, false, (effect == KeyChange::References).then_some(snapshot));
         } else if semantic_complete {
             let files = self.shared.files.lock();
             let layout = self.shared.layout.lock();
@@ -1166,7 +1235,12 @@ impl Session {
         if any_background || !outcome.added.is_empty() || !outcome.removed.is_empty()
             || (semantic_changed && unfinished.is_empty()) {
             self.note_bg_change(rel_path, rev, &outcome);
-            self.schedule_background();
+            if effect == KeyChange::References && !any_background {
+                self.mark_stale();
+                self.shared.need_correction();
+            } else {
+                self.schedule_background();
+            }
         }
         let host_us = [
             t_seg.as_micros() as u64,
@@ -1312,14 +1386,16 @@ impl Session {
             let wanted: Vec<String> = files
                 .values()
                 .flat_map(|fb| crate::document::input_targets(&fb.text))
-                .filter(|t| !files.contains_key(t))
+                .filter(|t| !files.contains_key(tracked_key(&files, t)))
                 .collect();
             if wanted.is_empty() || files.len() > 256 {
                 break;
             }
             let mut any = false;
-            for rel in wanted {
-                if files.contains_key(&rel) {
+            for spelling in wanted {
+                let rel = crate::document::disk_key(&self.shared.cfg.project_root, &spelling);
+                if let Some(fb) = files.get_mut(&rel) {
+                    fb.remember_name(&rel, &spelling);
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(self.shared.cfg.project_root.join(&rel))
@@ -1328,10 +1404,9 @@ impl Session {
                     continue;
                 };
                 let rev = self.shared.source_revision.load(Ordering::SeqCst);
-                files.insert(
-                    rel,
-                    FileBuf::with_block_envs(&text, &mut self.shared.ids.lock(), rev, envs.clone()),
-                );
+                let mut fb = FileBuf::with_block_envs(&text, &mut self.shared.ids.lock(), rev, envs.clone());
+                fb.remember_name(&rel, &spelling);
+                files.insert(rel, fb);
                 added += 1;
                 any = true;
             }
@@ -1339,18 +1414,18 @@ impl Session {
                 break;
             }
         }
-        if added > 0 {
-            *self.shared.inputted.lock() = crate::document::inputted_files(&texts_of(&files));
-        }
+        *self.shared.inputted.lock() = input_keys(&files, crate::document::inputted_files(&texts_of(&files)));
         added
     }
 
     pub fn export_pdf(&self, out: impl Into<PathBuf>) -> u64 {
         let job = self.shared.edit_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        // The worker may still be finishing a layout or an earlier export.
+        let texts = texts_of(&self.shared.files.lock());
         self.shared
             .bg_signal
             .0
-            .send(BgCmd::Export(job, out.into()))
+            .send(BgCmd::Export(job, out.into(), texts))
             .ok();
         job
     }

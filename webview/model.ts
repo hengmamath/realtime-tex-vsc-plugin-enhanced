@@ -26,6 +26,8 @@ export interface LayoutInput {
   pages: PageUpdate[];
   pagesTotal: number;
   placements: Placement[];
+  /** Merge these placements into the previous layout instead of replacing its map. */
+  placementDelta?: boolean;
   /** Keep overlays with revision >= this (the layout is stale since it); null drops them all. */
   keepFromRevision: number | null;
   /** Obsolete overlays removed atomically with this background update. */
@@ -61,7 +63,7 @@ export class PreviewModel {
     }
     this.pagesTotal = input.pagesTotal;
     for (const n of [...this.pages.keys()]) if (n > input.pagesTotal) this.pages.delete(n);
-    this.placements.clear();
+    if (!input.placementDelta) this.placements.clear();
     for (const pl of input.placements) this.placements.set(pl.par_id, pl.fragments);
     const removed = new Set(input.dropOverlayIds);
     for (const [id, ov] of [...this.overlays]) {
